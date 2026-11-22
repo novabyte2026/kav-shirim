@@ -1,3 +1,8 @@
 node_modules/
 .env
 *.env
+
+סיכום-*.txt
+
+# גיבויים מקומיים של server.js (לא נדחפים)
+server.js.גיבוי-*

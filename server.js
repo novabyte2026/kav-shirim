@@ -85,6 +85,16 @@ const DL_MS = int(env.DL_MS, 300000, 60000, 900000);     // תקרה להורד�
 const WAIT_MS = int(env.WAIT_MS, 420000, 60000, 900000); // כמה זמן מתקשר ממתין לשיר
 const PORT = env.PORT || 3000;
 
+// ----- חתוך חכם -----
+// אחרי ההורדה וההמרה, מעלים קודם רק את תחילת השיר (PART1_SEC שניות) ומתחילים
+// להשמיע אותה מיד, בזמן ששאר השיר (ההעלאה הגדולה לספרייה + ההמשך) רץ ברקע.
+// כך המתקשר שומע מוקדם יותר. העוצמה נמדדת פעם אחת על השיר השלם ורק אז מפצלים
+// בגבול דגימה מדויק, כך ששני החלקים זהים לגמרי בעוצמה - אין שום שינוי בתפר.
+// יש תפר אחד: הפסקת רשת קצרה (פחות משנייה) במעבר מהחלק הראשון לשני.
+// SMARTCUT=0 מכבה וחוזר להשמעת קובץ שלם אחד כמו קודם.
+const SMARTCUT = env.SMARTCUT !== '0';
+const PART1_SEC = int(env.PART1_SEC, 40, 15, 180);
+
 // ======================================================================
 // עוזרים
 // ======================================================================
@@ -823,6 +833,31 @@ function wavInfo(buf) {
   const bps = fmt.rate * fmt.ch * Math.max(1, fmt.bits / 8);
   return { ...fmt, codec, secs: Math.round(data / bps * 10) / 10 };
 }
+
+// פיצול קובץ WAV (PCM מונו 16 ביט - בדיוק מה שהקו מייצר) לשני חלקים בגבול
+// דגימה מדויק. אין כאן שום עיבוד מחדש: שני החלקים הם בדיוק אותן דגימות של
+// הקובץ השלם, אז חלק1+חלק2 = השיר המלא, זהה לחלוטין, בלי שינוי עוצמה בתפר.
+// מחזיר null (ואז משמיעים את הקובץ השלם כרגיל) אם הפורמט לא מתאים לפיצול.
+function sliceWav(buf, splitSec) {
+  if (!buf || buf.length < 44 || buf.subarray(0, 4).toString() !== 'RIFF') return null;
+  const info = wavInfo(buf);
+  if (!info || info.codec !== 'PCM' || info.ch !== 1 || info.bits !== 16) return null;
+  let off = 12, dataOff = 0, dataSize = 0;
+  while (off + 8 <= buf.length) {
+    const id = buf.toString('ascii', off, off + 4), size = buf.readUInt32LE(off + 4);
+    if (id === 'data') { dataOff = off + 8; dataSize = Math.min(size, buf.length - dataOff); break; }
+    off += 8 + size + (size & 1);
+  }
+  if (!dataOff || dataSize < 32000) return null;
+  const block = info.ch * (info.bits / 8);               // 2 בתים לדגימה
+  let cut = Math.floor(splitSec * info.rate) * block;
+  cut = Math.max(block, Math.min(cut, dataSize));
+  const pcm = buf.subarray(dataOff, dataOff + dataSize);
+  const p1 = wav(Buffer.from(pcm.subarray(0, cut)), info.rate);
+  // פחות משנייה נשארה - שיר קצר, אין צורך בחלק שני
+  const p2 = (dataSize - cut) >= info.rate * block ? wav(Buffer.from(pcm.subarray(cut)), info.rate) : null;
+  return { p1, p2 };
+}
 async function verifyStored(n, ourSecs) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kavver-'));
   try {
@@ -871,7 +906,7 @@ let busy = false;
 let lastBot = 0;          // מתי יוטיוב חסם אותנו לאחרונה
 
 // redo = מספר קיים בספרייה שצריך לעבד מחדש (שדרוג שמע), באותו מספר
-function getJob(track, redo) {
+function getJob(track, redo, bg) {
   let j = jobs.get(track.id);
   if (j && j.state !== 'fail' && !(redo && j.state === 'done')) {
     // מתקשר מבקש שיר שממתין לשדרוג ברקע - מקדמים אותו לראש התור
@@ -881,8 +916,10 @@ function getJob(track, redo) {
     }
     return j;
   }
-  j = { vid: track.id, title: track.title, state: 'queued', pct: 0, err: '', kind: '', n: '', redo: redo || '', t0: Date.now() };
+  j = { vid: track.id, title: track.title, state: 'queued', pct: 0, err: '', kind: '', n: '', redo: redo || '', bg: !!bg,
+        p1: '', p2: '', p1ready: false, p2ready: false, t0: Date.now() };
   j.promise = new Promise(res => { j.resolve = res; });
+  j.p1promise = new Promise(res => { j.p1resolve = res; });
   jobs.set(track.id, j);
   // בקשות של מתקשרים קודמות לשדרוגים שברקע
   if (redo) queue.push(j);
@@ -905,9 +942,14 @@ async function pump() {
     log('הורדה נכשלה:', j.vid, j.err.slice(0, 300));
   } finally {
     j.resolve(j);
+    try { j.p1resolve(j); } catch (e) {}   // שהממתין בשיחה לא ייתקע אם אין חלק ראשון
     busy = false;
-    // מנקים עבודות ישנות מהזיכרון
-    for (const [k, v] of jobs) if (v.state !== 'queued' && v.state !== 'run' && Date.now() - v.t0 > 3600000) jobs.delete(k);
+    // מנקים עבודות ישנות מהזיכרון, ואת קבצי החלקים הזמניים שלהן מימות
+    for (const [k, v] of jobs) if (v.state !== 'queued' && v.state !== 'run' && Date.now() - v.t0 > 3600000) {
+      if (v.p1) del(v.p1 + '.wav');
+      if (v.p2) del(v.p2 + '.wav');
+      jobs.delete(k);
+    }
     setImmediate(pump);
   }
 }
@@ -928,12 +970,37 @@ async function doJob(j) {
     const out = path.join(dir, 'song.wav');
     const size = await media.convert(src, out);
     try { fs.unlinkSync(src); } catch (e) {}
-    j.state = 'upload';
+    const songBuf = fs.readFileSync(out);
     n = j.redo || await libReserve();
-    await uploadAudio(LIB + '/' + n + '.wav', fs.readFileSync(out), 240000);
+
+    // ----- חתוך חכם: מעלים קודם את ההתחלה כדי שהמתקשר ישמע מהר -----
+    // רק כשמתקשר ממתין להאזנה (לא בשדרוג רקע, לא ב/add ולא בזריעה).
+    let parts = null;
+    if (SMARTCUT && !j.redo && !j.bg) parts = sliceWav(songBuf, PART1_SEC);
+    if (parts) {
+      try {
+        j.p1 = WORK + '/kavp1_' + n;
+        await uploadAudio(j.p1 + '.wav', parts.p1, 120000);
+        j.p1ready = true;
+        j.p1resolve(j);                 // מכאן המתקשר יכול להתחיל לשמוע
+        log('חתוך חכם: חלק ראשון מוכן', 'kavp1_' + n, (Date.now() - t0) + 'ms');
+      } catch (e) { log('חתוך חכם: חלק ראשון נכשל, ממשיכים בקובץ שלם:', e.message); j.p1 = ''; parts = null; }
+    }
+
+    j.state = 'upload';
+    await uploadAudio(LIB + '/' + n + '.wav', songBuf, 240000);   // הקובץ המלא -> הספרייה
     await libAdd(j.vid, n, j.title);
     // ברקע, בלי לעכב את המתקשר: מה ימות שמרה בפועל
     if (env.VERIFY_UPLOADS !== '0') verifyStored(n, Math.round((size - 44) / 1600) / 10).catch(() => {});
+
+    // ----- חלק שני (שאר השיר), בזמן שההתחלה כבר מתנגנת -----
+    if (parts) {
+      try {
+        if (parts.p2) { j.p2 = WORK + '/kavp2_' + n; await uploadAudio(j.p2 + '.wav', parts.p2, 180000); }
+        j.p2ready = true;              // p2 ריק = שיר קצר, אין המשך
+      } catch (e) { log('חתוך חכם: חלק שני נכשל:', e.message); j.p2 = ''; j.p2ready = true; }
+    }
+
     j.n = n;
     j.state = 'done';
     log(j.redo ? 'עובד מחדש בספרייה:' : 'נשמר בספרייה:', n, '|', j.title, '|', Math.round(size / 1024) + 'KB', (Date.now() - t0) + 'ms');
@@ -953,7 +1020,11 @@ setInterval(() => {
   for (const id of Object.keys(calls)) if (now - calls[id].t > 3 * 3600000) { cleanupCall(calls[id]); delete calls[id]; }
 }, 600000).unref();
 
-function cleanupCall(s) { if (s && s.rec) { del(WORK + '/' + s.rec + '.wav'); s.rec = null; } }
+function cleanupCall(s) {
+  if (!s) return;
+  if (s.rec) { del(WORK + '/' + s.rec + '.wav'); s.rec = null; }
+  if (s.parts) { for (const p of s.parts) if (p) del(p + '.wav'); s.parts = null; }
+}
 
 // כל סבב מקבל שם פרמטר חדש - ימות צוברת פרמטרים לאורך השיחה
 const nextP = (s, pre) => { s.n++; s.p = pre + s.e + s.n; return s.p; };
@@ -970,7 +1041,7 @@ const M = {
   err: 'הייתה תקלה. אמרו שוב את שם השיר ובסיום הקישו סולמית',
   voice: 'אמרו שוב את שם השיר',
   menu: 'להשמעה עכשיו הקישו 1. לשמירה בספרייה הקישו 2. לתוצאה הבאה הקישו 3. לחיפוש אחר הקישו 4. לתפריט הראשי הקישו 0',
-  dl: 'מוריד את השיר. זה לוקח בערך דקה. כדי לא לחכות הקישו 9, והשיר יישמר בספרייה',
+  dl: 'מוריד את השיר, עוד רגע מתחילים. כדי לא לחכות הקישו 9, והשיר יישמר בספרייה',
   after: 'לשמיעה חוזרת הקישו 1. לשיר אחר הקישו 2. לספריית השירים הקישו 6. לתפריט הראשי הקישו 0'
 };
 
@@ -1032,6 +1103,20 @@ function playNow(s, j) {
   return askKey(s, 'play', [T('מנגן ' + j.title), 'f-/' + LIB + '/' + j.n], 1);
 }
 
+// חתוך חכם: משמיעים קודם את תחילת השיר (חלק ראשון), והמשכו ברקע
+function playPart1(s, j) {
+  s.playing = j;
+  s.part = j;
+  s.holds = 0;
+  (s.parts = s.parts || []).push(j.p1);
+  return askKey(s, 'play1', [T('מנגן ' + j.title), 'f-/' + j.p1], 1);
+}
+function playPart2(s, j) {
+  s.playing = j;
+  if (j.p2) (s.parts = s.parts || []).push(j.p2);
+  return askKey(s, 'play', ['f-/' + j.p2], 1);   // בסיומו -> תפריט "אחרי השיר"
+}
+
 function failMsg(j) {
   if (j.kind === 'bot') return 'יוטיוב חסם את ההורדה. צריך לחדש את החיבור ליוטיוב בשרת';
   if (j.kind === 'unavailable') return 'הסרטון הזה לא זמין להורדה';
@@ -1088,7 +1173,7 @@ async function step(s, q) {
       if (key === '4') return askRec(s, M.ask);
       if (key === '0') return 'go_to_folder=/';
       if (key === '2') {
-        const j = getJob(t);
+        const j = getJob(t, '', true);   // שמירה בלבד - אין צורך בחלקי "חתוך חכם"
         const msg = j.state === 'done' ? 'השיר כבר נמצא בספרייה' : 'השיר יורד ויישמר בספרייה בשלוחה ' + LIB + ' בעוד כדקה';
         return askRec(s, msg + '. לשיר נוסף אמרו את שמו ובסיום הקישו סולמית');
       }
@@ -1105,25 +1190,40 @@ async function step(s, q) {
     case 'dl': {
       const j = s.wait;
       if (key === '9') { s.wait = null; return askRec(s, 'השיר ימשיך לרדת ויישמר בספרייה. ' + M.ask); }
-      const r = await Promise.race([j.promise, sleep(6000).then(() => null)]);
-      if (!r) {
-        if (Date.now() - s.t0 > WAIT_MS) {
-          s.wait = null;
-          return askRec(s, 'ההורדה לוקחת יותר מדי זמן. השיר יישמר בספרייה כשיסתיים. ' + M.ask);
-        }
-        s.holds++;
-        // מדי פעם עדכון קצר, כדי שהמתקשר יידע שהקו חי
-        if (s.holds % 4 === 0) {
-          const msg = j.state === 'run' && j.pct > 0 ? 'הורדו ' + j.pct + ' אחוז'
-            : j.state === 'convert' || j.state === 'upload' ? 'כמעט מוכן'
-            : j.state === 'queued' ? 'ממתין בתור' : 'עוד רגע';
-          return hold(s, 'dl', msg);
-        }
-        return hold(s, 'dl');
+      // מחכים עד שההתחלה מוכנה (חתוך חכם), או שכל השיר מוכן, או 6 שניות
+      await Promise.race([j.p1promise, j.promise, sleep(6000).then(() => null)]);
+      // חתוך חכם: ברגע שההתחלה מוכנה - מתחילים לשמוע מיד
+      if (j.p1 && j.p1ready && j.state !== 'fail') { s.wait = null; return playPart1(s, j); }
+      if (j.state === 'done') { s.wait = null; return playNow(s, j); }
+      if (j.state === 'fail') { s.wait = null; return askRec(s, failMsg(j) + '. אמרו שם של שיר אחר ובסיום הקישו סולמית'); }
+      // עדיין בעבודה
+      if (Date.now() - s.t0 > WAIT_MS) {
+        s.wait = null;
+        return askRec(s, 'ההורדה לוקחת יותר מדי זמן. השיר יישמר בספרייה כשיסתיים. ' + M.ask);
       }
-      s.wait = null;
-      if (r.state === 'done') return playNow(s, r);
-      return askRec(s, failMsg(r) + '. אמרו שם של שיר אחר ובסיום הקישו סולמית');
+      s.holds++;
+      // מדי פעם עדכון קצר, כדי שהמתקשר יידע שהקו חי
+      if (s.holds % 4 === 0) {
+        const msg = j.state === 'run' && j.pct > 0 ? 'הורדו ' + j.pct + ' אחוז'
+          : j.state === 'convert' || j.state === 'upload' ? 'כמעט מוכן'
+          : j.state === 'queued' ? 'ממתין בתור' : 'עוד רגע';
+        return hold(s, 'dl', msg);
+      }
+      return hold(s, 'dl');
+    }
+    case 'play1': {
+      // הסתיים החלק הראשון (חתוך חכם). בלי הקשה -> ממשיכים לחלק השני.
+      const j = s.part;
+      if (key) return askKey(s, 'after', [T(M.after)], 6);           // המתקשר הקיש - עוצרים
+      if (!j || j.state === 'fail') return askKey(s, 'after', [T(M.after)], 6);
+      if (j.p2ready) {
+        if (j.p2) return playPart2(s, j);
+        return askKey(s, 'after', [T(M.after)], 6);                  // שיר קצר - נגמר
+      }
+      // נדיר: החלק השני עוד לא מוכן - ממתינים מעט (שקט)
+      s.holds = (s.holds || 0) + 1;
+      if (s.holds > 90) return askKey(s, 'after', [T(M.after)], 6);
+      return hold(s, 'play1');
     }
     case 'play':
       return askKey(s, 'after', [T(M.after)], 6);
@@ -1401,7 +1501,7 @@ app.get('/add', async (req, res) => {
   try {
     const items = await ytSearch(q);
     if (!items.length) return res.json({ found: 0 });
-    const j = getJob(items[0]);
+    const j = getJob(items[0], '', true);
     if (req.query.wait === '1') await j.promise;
     res.json({ title: items[0].title, vid: j.vid, state: j.state, n: j.n, err: j.err || undefined });
   } catch (e) { res.status(500).json({ error: e.message }); }
@@ -1414,7 +1514,7 @@ async function seed() {
     try {
       const items = await ytSearch(q);
       if (!items.length) { log('[זריעה]', q, '- לא נמצא'); continue; }
-      const j = getJob(items[0]);
+      const j = getJob(items[0], '', true);
       await j.promise;
       log('[זריעה]', q, '->', j.state === 'done' ? 'בספרייה כ-' + j.n : 'נכשל: ' + j.err.slice(0, 200));
     } catch (e) { log('[זריעה]', q, 'נכשל:', e.message); }
