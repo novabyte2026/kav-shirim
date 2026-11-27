@@ -57,8 +57,9 @@ const YTDLP = env.YTDLP_PATH || 'yt-dlp';
 const FFMPEG = env.FFMPEG_PATH || 'ffmpeg';
 const POT = env.POT_BASE_URL === undefined ? 'http://127.0.0.1:4416' : String(env.POT_BASE_URL).trim();
 const YT_CLIENTS = env.YT_CLIENTS || 'tv,web_safari,mweb';
-// האיכות הכי טובה מיוטיוב (opus 160k). ההורדה גדולה יותר בכמה מאות KB, זניח.
-const YT_FORMAT = env.YT_FORMAT || 'bestaudio/18/best';
+// האיכות הכי טובה מיוטיוב: שמע בלבד (opus כ-160k). בלי גרסאות DRC (דחיסת עוצמה של
+// יוטיוב - בדיוק ה"הנמכות" שאסור לנו). 18 = סאונד מתוך סרטון 360p (AAC כ-96k), גיבוי בלבד.
+const YT_FORMAT = env.YT_FORMAT || 'bestaudio[format_id!*=drc]/bestaudio/18/best';
 // ----- שמע לטלפון: נקי, חלק, בלי שום שינוי עוצמה באמצע השיר -----
 // כללי ברזל (נלמדו בדרך הקשה, 19.11.2026):
 //   * אסור compressor/limiter רגיל: כל אחד מהם מנמיך ומעלה תוך כדי השיר,
@@ -651,19 +652,25 @@ async function potUp() {
 // light: עוגיות בלי ספק PO Token (לקוח tv לא דורש אותו) - הכי חסכוני בזיכרון
 // pot:   עוגיות + PO Token - הנוסחה שהוכחה בייצור
 // anon:  בלי עוגיות, עם PO Token - כשהעוגיות פגו
-// fast:  כמו light אבל רק לקוח web_safari - חצי מהעבודה על אתגרי ה-JS של יוטיוב.
-//        (נמדד ב-Render 27.11: tv לבד נכשל ב-"The page needs to be reloaded", ו-light
-//        מצליח בזכות web_safari.) אם fast לא מצליח, השרת עובר לבד ל-light וזוכר מה עבד.
+// איכות: web_safari בלי PO Token מקבל רק את פורמט 18 (סאונד של סרטון, AAC כ-96k) - נמדד
+// ב-Render 27.11. לקוחות הטלוויזיה מקבלים את השמע המלא (opus) בלי PO Token, אבל tv
+// הרגיל נשבר ("The page needs to be reloaded"). ב-yt-dlp הנוכחי לקוחות ברירת המחדל
+// למשתמש מחובר הם tv_samsung, web_embedded, web - ולכן:
+// fast:  tv_samsung לבד - איכות מלאה ולקוח אחד (מהיר).
+// auto:  ברירת המחדל של yt-dlp למשתמש מחובר.
+// light: tv,web_safari - מה שעבד עד עכשיו (פורמט 18), גיבוי.
+// השרת עובר לבד לדרך הבאה אם אחת נכשלת, וזוכר מה עבד. הפורמט שירד כתוב בלוג.
 const WAYS = {
-  fast: { cookies: true, pot: false, clients: env.YT_CLIENTS_FAST || 'web_safari' },
+  fast: { cookies: true, pot: false, clients: env.YT_CLIENTS_FAST || 'tv_samsung' },
+  auto: { cookies: true, pot: false, clients: '' },
   light: { cookies: true, pot: false, clients: env.YT_CLIENTS_LIGHT || 'tv,web_safari' },
   pot: { cookies: true, pot: true, clients: YT_CLIENTS },
   anon: { cookies: false, pot: true, clients: '' }
 };
-const WAY_NAMES = { fast: 'עוגיות (web_safari)', light: 'עוגיות', pot: 'עוגיות+PO', anon: 'בלי עוגיות' };
+const WAY_NAMES = { fast: 'עוגיות (tv_samsung)', auto: 'עוגיות (ברירת מחדל)', light: 'עוגיות (tv,web_safari)', pot: 'עוגיות+PO', anon: 'בלי עוגיות' };
 let bestWay = env.YT_WAY || '';   // הדרך שעבדה לאחרונה - מנסים אותה ראשונה
 function wayOrder() {
-  const all = (COOKIE_FILE ? (env.YT_FAST === '0' ? ['light', 'pot'] : ['fast', 'light', 'pot']) : []).concat(POT ? ['anon'] : []);
+  const all = (COOKIE_FILE ? (env.YT_FAST === '0' ? ['light', 'pot'] : ['fast', 'auto', 'light', 'pot']) : []).concat(POT ? ['anon'] : []);
   if (!all.length) all.push('anon');
   return bestWay && all.includes(bestWay) ? [bestWay, ...all.filter(w => w !== bestWay)] : all;
 }
