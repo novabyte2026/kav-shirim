@@ -843,6 +843,7 @@ function ywMsg(line) {
   if (!jb) return;
   if (m.type === 'pid') { jb.pid = m.pid; if (jb.killReq) jb.kill(); }
   else if (m.type === 'pct') { if (jb.onPct) jb.onPct(m.pct); }
+  else if (m.type === 'trace') { for (const l of m.lines || []) log('[מעקב yt-dlp]', short(l, 140)); }
   else if (m.type === 'done') jb.finish({ code: m.code, out: m.out || '', err: m.err || '' });
   else if (m.type === 'exit') {
     yw.jobs.delete(m.id);
@@ -903,7 +904,7 @@ function ytOpts(way, outTpl) {
 async function ytExec(url, way, o) {
   if (way.pot) ywStop('מפנים זיכרון לספק ה-PO Token');   // ספק ה-PO כבד: לא שניהם יחד ב-512MB
   else {
-    const p = ywRun({ url, simulate: !!o.simulate, opts: ytOpts(way, o.outTpl) }, o.ms, o.onPct, o.ctl);
+    const p = ywRun({ url, simulate: !!o.simulate, trace: !!o.trace, opts: ytOpts(way, o.outTpl) }, o.ms, o.onPct, o.ctl);
     if (p) {
       const r = await p;
       if (r.code !== -1) return { ...r, how: 'חם' };
@@ -1696,7 +1697,13 @@ async function probeDownload() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kavprobe-'));
   try {
     const t0 = Date.now();
-    const src = await media.download(vid, dir, () => {});
+    // בדרך שעבדה בבדיקה הקודמת, עם מעקב זמנים מפורט לכל שלב של yt-dlp (נכתב ללוג)
+    const way = WAYS[bestWay] || WAYS.light;
+    const r = await ytLock(() => ytExec('https://www.youtube.com/watch?v=' + vid, way,
+      { outTpl: path.join(dir, 'src.%(ext)s'), ms: DL_MS, trace: env.YT_TRACE !== '0' }));
+    const f = fs.readdirSync(dir).find(x => x.startsWith('src.') && !/\.(part|ytdl)$/.test(x));
+    if (r.code !== 0 || !f) { const e = new Error(short(r.err, 300) || 'yt-dlp נכשל'); e.kind = classify(r.err || ''); throw e; }
+    const src = path.join(dir, f);
     const t1 = Date.now();
     const c = await media.convert(src, path.join(dir, 'p.wav'));
     return 'הורדה ' + secs(t1 - t0) + ', המרה ' + secs(Date.now() - t1) + ' (סרטון של 19 שניות). ' + c.how;

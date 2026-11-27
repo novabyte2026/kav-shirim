@@ -58,10 +58,14 @@ def run_job(job):
     """מריץ עבודה אחת ומדווח עליה. לא זורק."""
     jid = job.get('id')
     msgs = []
+    trace = [] if job.get('trace') else None
+    t_start = time.time()
 
     class Log:
         def debug(self, m):
-            pass
+            # מצב מעקב (בדיקת העלייה): כל שלב של yt-dlp עם הזמן שעבר, כדי לראות מה איטי
+            if trace is not None and not str(m).startswith('[download]  '):
+                trace.append('%5.1fs %s' % (time.time() - t_start, str(m)[:110]))
 
         def info(self, m):
             pass
@@ -92,6 +96,8 @@ def run_job(job):
         opts = dict(job.get('opts') or {})
         opts.update({'logger': Log(), 'progress_hooks': [hook], 'quiet': True,
                      'noprogress': True, 'no_color': True})
+        if trace is not None:
+            opts['verbose'] = True
         with YoutubeDL(opts) as y:
             info = y.extract_info(job['url'], download=not job.get('simulate')) or {}
             if job.get('simulate'):
@@ -105,13 +111,26 @@ def run_job(job):
                     (str(int(info['abr'])) + 'k') if info.get('abr') else '',
                     (str(round(size / 1048576, 1)) + 'MB') if size else '') if x)
                 code = getattr(y, '_download_retcode', 0)
+        flush_trace(jid, trace)
         emit({'type': 'done', 'id': jid, 'code': int(code or 0), 'out': out,
               'err': '\n'.join(msgs)[-3000:]})
     except BaseException as e:  # noqa: BLE001 - כל כשל חוזר כטקסט, כמו בשורת הפקודה
         text = '\n'.join(msgs)
         if str(e) and str(e) not in text:
             text += '\n' + type(e).__name__ + ': ' + str(e)
+        flush_trace(jid, trace)
         emit({'type': 'done', 'id': jid, 'code': 1, 'out': out, 'err': text[-3000:]})
+
+
+def flush_trace(jid, trace):
+    if not trace:
+        return
+    skip = ('[debug] Optional libraries', '[debug] Request Handlers', '[debug] Plugin directories',
+            '[debug] Encodings', '[debug] params', '[debug] exe versions', '[debug] Python ')
+    trace = [t for t in trace if not t.lstrip().split(' ', 1)[-1].startswith(skip)][:90]
+    # בחלקים קטנים, כל אחד בכתיבה אטומית אחת
+    for k in range(0, len(trace), 12):
+        emit({'type': 'trace', 'id': jid, 'lines': trace[k:k + 12]})
 
 
 def child(job):
