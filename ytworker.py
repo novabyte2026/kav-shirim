@@ -43,6 +43,38 @@ from yt_dlp import YoutubeDL  # noqa: E402
 from yt_dlp.plugins import load_all_plugins  # noqa: E402
 
 load_all_plugins()  # תוסף ספק ה-PO Token (bgutil) מ-/etc/yt-dlp/plugins
+
+
+def _player_cache():
+    """
+    פתרון אתגרי ה-JS של יוטיוב (Deno) מנתח בכל שיר מחדש את כל נגן יוטיוב
+    (2.5MB של JS). על 0.1 מעבד זה 10 שניות מכל הורדה (נמדד ב-Render 27.11).
+    ל-yt-dlp יש מטמון מובנה לגרסה המעובדת והקטנה של הנגן, והוא כבוי אצלם רק
+    בגלל גודל הקבצים בדיסק. מדליקים אותו: הנגן מנותח פעם אחת (בבדיקת העלייה),
+    ומאז כל שיר מקבל את הגרסה המוכנה. נגנים ישנים (יוטיוב מחליפה מדי כמה ימים)
+    נמחקים מהמטמון אחרי 3 ימים. YT_PLAYER_CACHE=0 מכבה.
+    """
+    if os.environ.get('YT_PLAYER_CACHE', '1') == '0':
+        return 'כבוי'
+    from yt_dlp.extractor.youtube.jsc._builtin import ejs
+    ejs.EJSBaseJCP._ENABLE_PREPROCESSED_PLAYER_CACHE = True
+    root = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'yt-dlp', ejs.EJSBaseJCP._CACHE_SECTION)
+    old = 0
+    try:
+        for f in os.listdir(root):
+            p = os.path.join(root, f)
+            if f.startswith('player') and time.time() - os.path.getmtime(p) > 3 * 86400:
+                os.remove(p)
+                old += 1
+    except OSError:
+        pass
+    return 'פעיל' + (' (נמחקו %d ישנים)' % old if old else '')
+
+
+try:
+    PLAYER_CACHE = _player_cache()
+except Exception as e:  # noqa: BLE001 - גרסה אחרת של yt-dlp: ממשיכים בלי המטמון
+    PLAYER_CACHE = 'לא זמין: %s' % e
 # חימום: טוענים עכשיו את מחלץ יוטיוב האמיתי ואת שכבת הרשת, כדי שכל
 # הורדה תקבל אותם מוכנים
 with YoutubeDL({'quiet': True, 'no_warnings': True}) as _y:
@@ -148,7 +180,8 @@ def child(job):
 
 def main():
     emit({'type': 'ready', 'ms': int((time.time() - T0) * 1000),
-          'version': getattr(yt_dlp.version, '__version__', '?'), 'fork': FORK})
+          'version': getattr(yt_dlp.version, '__version__', '?'), 'fork': FORK,
+          'player_cache': PLAYER_CACHE})
     children = {}  # pid -> id
     buf = b''
     stdin = sys.stdin.fileno()

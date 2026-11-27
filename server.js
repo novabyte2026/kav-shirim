@@ -798,7 +798,8 @@ function ywStart() {
     yw.onReady = m => {
       clearTimeout(timer);
       yw.ready = true; yw.starting = null;
-      yw.info = 'מוכן (yt-dlp ' + m.version + ', עלה תוך ' + (Date.now() - t0) + 'ms' + (m.fork ? '' : ', בלי fork') + ')';
+      yw.info = 'מוכן (yt-dlp ' + m.version + ', עלה תוך ' + (Date.now() - t0) + 'ms' + (m.fork ? '' : ', בלי fork') +
+        ', מטמון נגן: ' + (m.player_cache || '?') + ')';
       log('yt-dlp חם:', yw.info);
       resolve(true);
     };
@@ -1852,6 +1853,12 @@ function start() {
       .then(() => runChecks(true, true)).then(seed).then(upgradeAudio)
       .catch(e => log('בדיקות:', e.message)), 15000);
     setInterval(() => runChecks(true).catch(() => {}), 6 * 3600000).unref();
+    // חימום שעתי כשהקו פנוי: אם יוטיוב החליפה את הנגן שלה, הניתוח האיטי שלו
+    // (פעם אחת לכל נגן) קורה עכשיו ברקע, ולא בזמן שמתקשר מחכה לשיר
+    setInterval(() => {
+      if (busy || queue.length || Object.keys(calls).length || env.YT_WARMUP === '0') return;
+      probeYoutube().catch(e => log('חימום yt-dlp נכשל:', e.message));
+    }, 60 * 60000).unref();
     // שמירה על השירות ער: Render מרדים אחרי 15 דקות בלי בקשות מבחוץ.
     // פנייה לכתובת הציבורית של עצמנו עוברת דרך Render ונחשבת תנועה נכנסת.
     const self = env.RENDER_EXTERNAL_URL || env.SELF_URL;
