@@ -14,6 +14,7 @@ FROM node:26-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ffmpeg \
       python3 \
+      python3-venv \
       ca-certificates \
       curl \
       unzip \
@@ -32,14 +33,20 @@ RUN unzip -o /tmp/deno.zip -d /usr/local/bin \
  && rm -f /tmp/deno.zip \
  && deno --version
 
-# ADD עם כתובת נבדק מחדש בכל בנייה, ולכן גרסה חדשה של yt-dlp נמשכת לבד.
-# ה-nightly ולא ה-stable: תיקונים לשינויים של יוטיוב מגיעים לשם קודם.
-ADD https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp /usr/local/bin/yt-dlp
-ADD https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/download/2.0.0/bgutil-ytdlp-pot-provider.zip /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip
-
-RUN chmod 755 /usr/local/bin/yt-dlp \
- && chmod 644 /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip \
+# yt-dlp מותקן כחבילת פייתון רגילה (pip) ולא כקובץ zip יחיד: ה-zip מהדר
+# מחדש את כל 1,045 המודולים שלו בכל הרצה (אין בו קבצים מהודרים), וזה עולה
+# עשרות שניות על 0.1 מעבד. pip מהדר פעם אחת, כאן בבנייה.
+# ה-nightly ולא ה-stable (--pre): תיקונים לשינויים של יוטיוב מגיעים לשם קודם.
+# [default] כולל את yt-dlp-ejs (פותר אתגרי ה-JS מקומית, בלי להוריד מגיטהאב).
+# ה-ADD של רשימת הגרסאות נבדק מחדש בכל בנייה: גרסה חדשה = התקנה מחדש.
+ADD https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/SHA2-256SUMS /tmp/yt-dlp-version
+RUN python3 -m venv /opt/yt \
+ && /opt/yt/bin/pip install --no-cache-dir --pre "yt-dlp[default]" \
+ && ln -sf /opt/yt/bin/yt-dlp /usr/local/bin/yt-dlp \
  && yt-dlp --version
+
+ADD https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/download/2.0.0/bgutil-ytdlp-pot-provider.zip /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip
+RUN chmod 644 /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip
 
 COPY --from=pot /app /opt/bgutil
 RUN test -f /opt/bgutil/build/main.js
@@ -48,14 +55,15 @@ WORKDIR /app
 COPY package.json ./
 RUN npm install --omit=dev
 
-COPY server.js ./
+COPY server.js ytworker.py ./
 COPY start.sh ./
 RUN chmod 755 start.sh
 
 # נתיבים מוחלטים, כדי ש-spawn לא יהיה תלוי ב-PATH של זמן הריצה
 ENV NODE_ENV=production \
     FFMPEG_PATH=/usr/local/bin/ffmpeg \
-    YTDLP_PATH=/usr/local/bin/yt-dlp \
+    YTDLP_PATH=/opt/yt/bin/yt-dlp \
+    YT_PYTHON=/opt/yt/bin/python3 \
     POT_BASE_URL=http://127.0.0.1:4416 \
     PORT=3000 \
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
