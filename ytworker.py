@@ -93,12 +93,18 @@ def run_job(job):
         opts.update({'logger': Log(), 'progress_hooks': [hook], 'quiet': True,
                      'noprogress': True, 'no_color': True})
         with YoutubeDL(opts) as y:
+            info = y.extract_info(job['url'], download=not job.get('simulate')) or {}
             if job.get('simulate'):
-                info = y.extract_info(job['url'], download=False) or {}
                 out = str(info.get('format_id') or '')
                 code = 0 if out else 1
             else:
-                code = y.download([job['url']])
+                # איזה פורמט ירד (לאבחון בלוג): מזהה, סוג, קצב, גודל
+                size = info.get('filesize') or info.get('filesize_approx') or 0
+                out = ' '.join(str(x) for x in (
+                    info.get('format_id'), info.get('ext'), info.get('acodec'),
+                    (str(int(info['abr'])) + 'k') if info.get('abr') else '',
+                    (str(round(size / 1048576, 1)) + 'MB') if size else '') if x)
+                code = getattr(y, '_download_retcode', 0)
         emit({'type': 'done', 'id': jid, 'code': int(code or 0), 'out': out,
               'err': '\n'.join(msgs)[-3000:]})
     except BaseException as e:  # noqa: BLE001 - כל כשל חוזר כטקסט, כמו בשורת הפקודה

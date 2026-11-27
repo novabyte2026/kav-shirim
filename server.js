@@ -651,15 +651,16 @@ async function potUp() {
 // light: עוגיות בלי ספק PO Token (לקוח tv לא דורש אותו) - הכי חסכוני בזיכרון
 // pot:   עוגיות + PO Token - הנוסחה שהוכחה בייצור
 // anon:  בלי עוגיות, עם PO Token - כשהעוגיות פגו
-// fast:  כמו light אבל רק לקוח tv - חצי מהעבודה על אתגרי ה-JS של יוטיוב.
-//        אם הוא לא מצליח, השרת עובר לבד ל-light וזוכר מה עבד.
+// fast:  כמו light אבל רק לקוח web_safari - חצי מהעבודה על אתגרי ה-JS של יוטיוב.
+//        (נמדד ב-Render 27.11: tv לבד נכשל ב-"The page needs to be reloaded", ו-light
+//        מצליח בזכות web_safari.) אם fast לא מצליח, השרת עובר לבד ל-light וזוכר מה עבד.
 const WAYS = {
-  fast: { cookies: true, pot: false, clients: env.YT_CLIENTS_FAST || 'tv' },
+  fast: { cookies: true, pot: false, clients: env.YT_CLIENTS_FAST || 'web_safari' },
   light: { cookies: true, pot: false, clients: env.YT_CLIENTS_LIGHT || 'tv,web_safari' },
   pot: { cookies: true, pot: true, clients: YT_CLIENTS },
   anon: { cookies: false, pot: true, clients: '' }
 };
-const WAY_NAMES = { fast: 'עוגיות (tv)', light: 'עוגיות', pot: 'עוגיות+PO', anon: 'בלי עוגיות' };
+const WAY_NAMES = { fast: 'עוגיות (web_safari)', light: 'עוגיות', pot: 'עוגיות+PO', anon: 'בלי עוגיות' };
 let bestWay = env.YT_WAY || '';   // הדרך שעבדה לאחרונה - מנסים אותה ראשונה
 function wayOrder() {
   const all = (COOKIE_FILE ? (env.YT_FAST === '0' ? ['light', 'pot'] : ['fast', 'light', 'pot']) : []).concat(POT ? ['anon'] : []);
@@ -699,7 +700,8 @@ async function tryWaysOnce(label, argsFor, okFn, ctl) {
       if (bestWay !== w) log('yt-dlp: הדרך שעובדת עכשיו -', WAY_NAMES[w]);
       bestWay = w;
       if (way.cookies) cookiesPersist().catch(e => log('עוגיות: שמירה נכשלה -', e.message));
-      log(label + ':', WAY_NAMES[w] + (r.how ? ' (' + r.how + ')' : ''), (Date.now() - t0) + 'ms, שיא זיכרון', MB(peak));
+      log(label + ':', WAY_NAMES[w] + (r.how ? ' (' + r.how + ')' : ''), (Date.now() - t0) + 'ms, שיא זיכרון', MB(peak) +
+        (r.how === 'חם' && r.out ? ', פורמט ' + short(r.out, 80) : ''));
       return { way: w, r };
     }
     last = short((r.err || r.out).split('\n').filter(l => /ERROR|WARNING: \[youtube\].*(PO Token|cookies)/.test(l)).join(' | ') || r.err || r.out, 500);
