@@ -4,11 +4,13 @@
 //   1. המתקשר אומר את שם השיר ומקיש סולמית (הקלטה).
 //   2. ג'מיני מתמלל (כמה מודלים במקביל, כדי שעומס על אחד לא יפיל שיחה).
 //      אם ג'מיני לא זמין - זיהוי הדיבור המובנה של ימות כגיבוי.
-//   3. חיפוש ביוטיוב (InnerTube, בלי מפתח) ותפריט:
-//        1 = להשמיע עכשיו (ממתינים להורדה ושומעים)
+//   3. חיפוש ביוטיוב (InnerTube, בלי מפתח). ברגע שנמצא שיר הוא מתחיל לרדת
+//      ברקע (הורדה מראש), בזמן שהמתקשר שומע את התפריט:
+//        1 = להשמיע עכשיו (בדרך כלל כבר מוכן - מתחיל מיד, כקובץ שלם אחד)
 //        2 = רק לשמור בספרייה (יורד ברקע, אפשר להמשיך או לנתק)
 //        3 = התוצאה הבאה   4 = חיפוש אחר
-//   4. ההורדה: yt-dlp -> ffmpeg (8kHz מונו) -> קובץ אחד בשלוחת הספרייה.
+//   4. ההורדה: yt-dlp חם (ytworker.py) -> ffmpeg (8kHz מונו, 2 מעברים) -> קובץ
+//      אחד בשלוחת הספרייה. אין פיצול לחלקים, ולכן אין שום תפר באמצע השיר.
 //
 // הספרייה (ברירת מחדל שלוחה 6) היא שלוחת השמעת קבצים רגילה של ימות. הקבצים
 // ממוספרים 000, 001, ... כמו שימות מצפה, ולכן נכנסים לשלוחה ושומעים את כל
@@ -55,8 +57,9 @@ const YTDLP = env.YTDLP_PATH || 'yt-dlp';
 const FFMPEG = env.FFMPEG_PATH || 'ffmpeg';
 const POT = env.POT_BASE_URL === undefined ? 'http://127.0.0.1:4416' : String(env.POT_BASE_URL).trim();
 const YT_CLIENTS = env.YT_CLIENTS || 'tv,web_safari,mweb';
-// האיכות הכי טובה מיוטיוב (opus 160k). ההורדה גדולה יותר בכמה מאות KB, זניח.
-const YT_FORMAT = env.YT_FORMAT || 'bestaudio/18/best';
+// האיכות הכי טובה מיוטיוב: שמע בלבד (opus כ-160k). בלי גרסאות DRC (דחיסת עוצמה של
+// יוטיוב - בדיוק ה"הנמכות" שאסור לנו). 18 = סאונד מתוך סרטון 360p (AAC כ-96k), גיבוי בלבד.
+const YT_FORMAT = env.YT_FORMAT || 'bestaudio[format_id!*=drc]/bestaudio/18/best';
 // ----- שמע לטלפון: נקי, חלק, בלי שום שינוי עוצמה באמצע השיר -----
 // כללי ברזל (נלמדו בדרך הקשה, 19.11.2026):
 //   * אסור compressor/limiter רגיל: כל אחד מהם מנמיך ומעלה תוך כדי השיר,
@@ -84,6 +87,16 @@ const MAX_SEC = int(env.SONG_MAX_MIN, 12, 1, 30) * 60;
 const DL_MS = int(env.DL_MS, 300000, 60000, 900000);     // תקרה להורדה+המרה+העלאה
 const WAIT_MS = int(env.WAIT_MS, 420000, 60000, 900000); // כמה זמן מתקשר ממתין לשיר
 const PORT = env.PORT || 3000;
+
+// ----- בלי המתנה, ובלי שום חיתוך -----
+// השיר תמיד מתנגן כקובץ שלם אחד (אין פיצול לחלקים, ולכן אין שום תפר).
+// ההמתנה נחסכת אחרת: ברגע שהחיפוש מוצא שיר, מתחילים להוריד אותו ברקע
+// (PREFETCH), בזמן שהמתקשר עוד שומע את התפריט. השיר מועלה לקובץ זמני בשלוחת
+// העבודה, וכשהמתקשר מקיש 1 הוא מתחיל מיד. שיר שלא נבחר - ההורדה שלו מבוטלת
+// והוא לא נכנס לספרייה. PREFETCH=0 מכבה.
+const PREFETCH = env.PREFETCH !== '0';
+const SPEC_TTL = int(env.SPEC_TTL_MIN, 30, 5, 180) * 60000;  // כמה זמן שומרים שיר שהורד מראש ולא נבחר
+const PRE = 'kavpre_';    // שם הקבצים הזמניים בשלוחת העבודה
 
 // ======================================================================
 // עוזרים
@@ -639,25 +652,37 @@ async function potUp() {
 // light: עוגיות בלי ספק PO Token (לקוח tv לא דורש אותו) - הכי חסכוני בזיכרון
 // pot:   עוגיות + PO Token - הנוסחה שהוכחה בייצור
 // anon:  בלי עוגיות, עם PO Token - כשהעוגיות פגו
+// איכות: web_safari בלי PO Token מקבל רק את פורמט 18 (סאונד של סרטון, AAC כ-96k) - נמדד
+// ב-Render 27.11. לקוחות הטלוויזיה מקבלים את השמע המלא (opus) בלי PO Token, אבל tv
+// הרגיל נשבר ("The page needs to be reloaded"). ב-yt-dlp הנוכחי לקוחות ברירת המחדל
+// למשתמש מחובר הם tv_samsung, web_embedded, web - ולכן:
+// fast:  tv_samsung לבד - איכות מלאה ולקוח אחד (מהיר).
+// auto:  ברירת המחדל של yt-dlp למשתמש מחובר.
+// light: tv,web_safari - מה שעבד עד עכשיו (פורמט 18), גיבוי.
+// השרת עובר לבד לדרך הבאה אם אחת נכשלת, וזוכר מה עבד. הפורמט שירד כתוב בלוג.
 const WAYS = {
+  fast: { cookies: true, pot: false, clients: env.YT_CLIENTS_FAST || 'tv_samsung' },
+  auto: { cookies: true, pot: false, clients: '' },
   light: { cookies: true, pot: false, clients: env.YT_CLIENTS_LIGHT || 'tv,web_safari' },
   pot: { cookies: true, pot: true, clients: YT_CLIENTS },
   anon: { cookies: false, pot: true, clients: '' }
 };
-const WAY_NAMES = { light: 'עוגיות', pot: 'עוגיות+PO', anon: 'בלי עוגיות' };
+const WAY_NAMES = { fast: 'עוגיות (tv_samsung)', auto: 'עוגיות (ברירת מחדל)', light: 'עוגיות (tv,web_safari)', pot: 'עוגיות+PO', anon: 'בלי עוגיות' };
 let bestWay = env.YT_WAY || '';   // הדרך שעבדה לאחרונה - מנסים אותה ראשונה
 function wayOrder() {
-  const all = (COOKIE_FILE ? ['light', 'pot'] : []).concat(POT ? ['anon'] : []);
+  const all = (COOKIE_FILE ? (env.YT_FAST === '0' ? ['light', 'pot'] : ['fast', 'auto', 'light', 'pot']) : []).concat(POT ? ['anon'] : []);
   if (!all.length) all.push('anon');
   return bestWay && all.includes(bestWay) ? [bestWay, ...all.filter(w => w !== bestWay)] : all;
 }
 
-async function tryWays(label, argsFor, okFn) {
-  try { return await tryWaysOnce(label, argsFor, okFn); }
+// ctl = בקר ביטול של עבודה (הורדה מראש שלא נבחרה): עוצר מיד, בלי לנסות דרכים נוספות
+const cancelled = () => { const e = new Error('בוטל'); e.kind = 'cancel'; return e; };
+async function tryWays(label, argsFor, okFn, ctl) {
+  try { return await tryWaysOnce(label, argsFor, okFn, ctl); }
   catch (e) {
     // חסימת בוט עם העוגיות הנוכחיות: מנסים פעם אחת את הסט השני (Render / עותק)
     if (e.kind !== 'bot' || !cookiesSwap()) throw e;
-    try { return await tryWaysOnce(label, argsFor, okFn); }
+    try { return await tryWaysOnce(label, argsFor, okFn, ctl); }
     catch (e2) {
       // שתיהן חסומות: חוזרים לעוגיות של Render ולא מנסים שוב חצי שעה
       altFailAt = Date.now();
@@ -667,20 +692,23 @@ async function tryWays(label, argsFor, okFn) {
   }
 }
 
-async function tryWaysOnce(label, argsFor, okFn) {
+async function tryWaysOnce(label, argsFor, okFn, ctl) {
   let last = '';
   for (const w of wayOrder()) {
+    if (ctl && ctl.cancelled) throw cancelled();
     const way = WAYS[w];
     if (way.pot && !(await potUp())) { last = 'ספק PO Token לא זמין'; continue; }
     const stop = memWatch();
     const t0 = Date.now();
     const r = await argsFor(way);
     const peak = stop();
+    if (ctl && ctl.cancelled) throw cancelled();
     if (okFn(r)) {
       if (bestWay !== w) log('yt-dlp: הדרך שעובדת עכשיו -', WAY_NAMES[w]);
       bestWay = w;
       if (way.cookies) cookiesPersist().catch(e => log('עוגיות: שמירה נכשלה -', e.message));
-      log(label + ':', WAY_NAMES[w], (Date.now() - t0) + 'ms, שיא זיכרון', MB(peak));
+      log(label + ':', WAY_NAMES[w] + (r.how ? ' (' + r.how + ')' : ''), (Date.now() - t0) + 'ms, שיא זיכרון', MB(peak) +
+        (r.how === 'חם' && r.out ? ', פורמט ' + short(r.out, 80) : ''));
       return { way: w, r };
     }
     last = short((r.err || r.out).split('\n').filter(l => /ERROR|WARNING: \[youtube\].*(PO Token|cookies)/.test(l)).join(' | ') || r.err || r.out, 500);
@@ -715,13 +743,22 @@ function classify(err) {
   return 'other';
 }
 
-function run(cmd, args, ms, onLine) {
+// ctl (לא חובה): בקר ביטול. ctl.kill() הורג את התהליך וכל מה שהוא הפעיל (למשל Deno)
+const GROUP = process.platform !== 'win32';
+function run(cmd, args, ms, onLine, ctl) {
   return new Promise(resolve => {
     let out = '', err = '', killed = false;
+    if (ctl && ctl.cancelled) return resolve({ code: -9, out, err: 'בוטל' });
     let p;
-    try { p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    try { p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: GROUP }); }
     catch (e) { return resolve({ code: -1, out, err: e.message }); }
-    const timer = setTimeout(() => { killed = true; try { p.kill('SIGKILL'); } catch (e) {} }, ms);
+    const kill = () => {
+      killed = true;
+      try { if (GROUP) process.kill(-p.pid, 'SIGKILL'); else p.kill('SIGKILL'); }
+      catch (e) { try { p.kill('SIGKILL'); } catch (e2) {} }
+    };
+    if (ctl) ctl.kill = kill;
+    const timer = setTimeout(kill, ms);
     const feed = (d, isErr) => {
       const s = d.toString();
       if (isErr) err = (err + s).slice(-6000); else out = (out + s).slice(-6000);
@@ -730,69 +767,216 @@ function run(cmd, args, ms, onLine) {
     p.stdout.on('data', d => feed(d, false));
     p.stderr.on('data', d => feed(d, true));
     p.on('error', e => { err += ' ' + e.message; });
-    p.on('close', code => { clearTimeout(timer); resolve({ code: killed ? -9 : code, out, err }); });
+    p.on('close', code => {
+      clearTimeout(timer);
+      if (ctl && ctl.kill === kill) ctl.kill = null;
+      resolve({ code: killed ? -9 : code, out, err });
+    });
   });
+}
+
+// ======================================================================
+// yt-dlp חם (ytworker.py): פייתון אחד שטוען את yt-dlp פעם אחת בעלייה
+// ======================================================================
+// הפעלה רגילה של yt-dlp טוענת ומהדרת מאות מודולים בכל הורדה. על 0.1 מעבד זה
+// עשרות שניות שהמתקשר מחכה. כאן הטעינה קורית פעם אחת, וכל הורדה רצה בתהליך-בן
+// שמקבל הכול מוכן. אם התהליך החם לא זמין או נופל - חוזרים לשורת הפקודה
+// הרגילה, כך שהקו לעולם לא תלוי בו. YT_WORKER=0 מכבה.
+const YT_PY = env.YT_PYTHON || '/opt/yt/bin/python3';
+const YT_WORKER = env.YT_WORKER_SCRIPT || path.join(__dirname, 'ytworker.py');
+const yw = { proc: null, ready: false, starting: null, buf: '', err: '', jobs: new Map(), seq: 0, crashes: [], stopping: false, info: 'לא הופעל' };
+
+function ywStart() {
+  if (env.YT_WORKER === '0') { yw.info = 'כבוי (YT_WORKER=0)'; return Promise.resolve(false); }
+  if (yw.ready && yw.proc) return Promise.resolve(true);
+  if (yw.starting) return yw.starting;
+  if (!fs.existsSync(YT_PY) || !fs.existsSync(YT_WORKER)) { yw.info = 'לא מותקן (' + YT_PY + ')'; return Promise.resolve(false); }
+  yw.crashes = yw.crashes.filter(t => Date.now() - t < 600000);
+  if (yw.crashes.length >= 3) { yw.info = 'נפל 3 פעמים ב-10 דקות, עובדים עם שורת הפקודה'; return Promise.resolve(false); }
+  const t0 = Date.now();
+  let p;
+  try { p = spawn(YT_PY, ['-u', YT_WORKER], { stdio: ['pipe', 'pipe', 'pipe'] }); }
+  catch (e) { yw.info = 'הפעלה נכשלה: ' + e.message; return Promise.resolve(false); }
+  yw.proc = p; yw.buf = ''; yw.err = ''; yw.stopping = false; yw.ready = false;
+  yw.starting = new Promise(resolve => {
+    const timer = setTimeout(() => {
+      if (yw.proc === p && !yw.ready) { ywStop(); yw.info = 'לא עלה תוך 3 דקות'; log('yt-dlp חם:', yw.info); resolve(false); }
+    }, 180000);
+    yw.onReady = m => {
+      clearTimeout(timer);
+      yw.ready = true; yw.starting = null;
+      yw.info = 'מוכן (yt-dlp ' + m.version + ', עלה תוך ' + (Date.now() - t0) + 'ms' + (m.fork ? '' : ', בלי fork') +
+        ', מטמון נגן: ' + (m.player_cache || '?') + ')';
+      log('yt-dlp חם:', yw.info);
+      resolve(true);
+    };
+    yw.onDead = () => { clearTimeout(timer); resolve(false); };
+  });
+  p.stdout.on('data', d => {
+    yw.buf += d;
+    let k;
+    while ((k = yw.buf.indexOf('\n')) >= 0) { const line = yw.buf.slice(0, k); yw.buf = yw.buf.slice(k + 1); ywMsg(line); }
+  });
+  p.stderr.on('data', d => { yw.err = (yw.err + d).slice(-3000); });
+  p.stdin.on('error', () => {});
+  p.on('error', e => { yw.err += ' ' + e.message; });
+  p.on('close', code => {
+    if (yw.proc !== p) return;
+    yw.proc = null; yw.ready = false; yw.starting = null;
+    for (const jb of yw.jobs.values()) jb.finish({ code: -1, out: '', err: 'yt-dlp חם נסגר: ' + short(yw.err, 300) });
+    yw.jobs.clear();
+    if (yw.onDead) yw.onDead();
+    if (!yw.stopping) {
+      yw.crashes.push(Date.now());
+      yw.info = 'נסגר (קוד ' + code + '): ' + short(yw.err, 200);
+      log('yt-dlp חם:', yw.info);
+    }
+  });
+  return yw.starting;
+}
+
+function ywStop(why) {
+  if (!yw.proc) return;
+  yw.stopping = true;
+  try { yw.proc.kill('SIGKILL'); } catch (e) {}
+  yw.info = 'כובה' + (why ? ' (' + why + ')' : '');
+  if (why) log('yt-dlp חם: כובה -', why);
+}
+
+function ywMsg(line) {
+  let m;
+  try { m = JSON.parse(line); } catch (e) { return; }
+  if (m.type === 'ready') { if (yw.onReady) yw.onReady(m); return; }
+  const jb = yw.jobs.get(m.id);
+  if (!jb) return;
+  if (m.type === 'pid') { jb.pid = m.pid; if (jb.killReq) jb.kill(); }
+  else if (m.type === 'pct') { if (jb.onPct) jb.onPct(m.pct); }
+  else if (m.type === 'trace') { for (const l of m.lines || []) log('[מעקב yt-dlp]', short(l, 140)); }
+  else if (m.type === 'done') jb.finish({ code: m.code, out: m.out || '', err: m.err || '' });
+  else if (m.type === 'exit') {
+    yw.jobs.delete(m.id);
+    jb.finish({ code: jb.killReq ? -9 : -1, out: '', err: 'התהליך נסגר בלי תשובה (קוד ' + m.code + ')' });
+  }
+}
+
+// מריץ עבודה בתהליך החם. מחזיר null אם הוא לא מוכן (ואז משתמשים בשורת הפקודה).
+function ywRun(req, ms, onPct, ctl) {
+  if (!yw.ready || !yw.proc) return null;
+  return new Promise(resolve => {
+    const id = 'j' + (++yw.seq);
+    const jb = { id, pid: 0, onPct, killReq: false, done: false };
+    jb.kill = () => {
+      jb.killReq = true;
+      if (!jb.pid) return;   // יוּרג ברגע שמספר התהליך יגיע
+      try { process.kill(-jb.pid, 'SIGKILL'); } catch (e) { try { process.kill(jb.pid, 'SIGKILL'); } catch (e2) {} }
+    };
+    const timer = setTimeout(() => { jb.kill(); jb.finish({ code: -9, out: '', err: 'פסק זמן' }); }, ms);
+    // הרשומה נשארת עד שהתהליך-הבן באמת נגמר, כדי שאפשר יהיה להרוג אותו גם אחרי ביטול
+    jb.finish = r => {
+      if (jb.done) return;
+      jb.done = true;
+      clearTimeout(timer);
+      if (ctl && ctl.kill === stopIt) ctl.kill = null;
+      resolve(r);
+    };
+    const stopIt = () => { jb.kill(); jb.finish({ code: -9, out: '', err: 'בוטל' }); };
+    if (ctl) {
+      if (ctl.cancelled) return jb.finish({ code: -9, out: '', err: 'בוטל' });
+      ctl.kill = stopIt;
+    }
+    yw.jobs.set(id, jb);
+    try { yw.proc.stdin.write(JSON.stringify({ id, ...req }) + '\n'); }
+    catch (e) { yw.jobs.delete(id); jb.finish({ code: -1, out: '', err: e.message }); }
+  });
+}
+
+// אותן הגדרות כמו ytdlpArgs, בצורה של ה-API של yt-dlp
+function ytOpts(way, outTpl) {
+  const ea = {};
+  if (way.pot && POT) ea['youtubepot-bgutilhttp'] = { base_url: [POT] };
+  if (way.clients) ea.youtube = { player_client: way.clients.split(',') };
+  const o = {
+    noplaylist: true, updatetime: false, extractor_retries: 2, retries: 3, fragment_retries: 3,
+    socket_timeout: 20, max_filesize: 80 * 1048576, format: YT_FORMAT,
+    outtmpl: { default: outTpl }, extractor_args: ea, remote_components: [env.YT_EJS || 'ejs:github']
+  };
+  if (way.cookies && COOKIE_FILE) o.cookiefile = COOKIE_FILE;
+  if (env.YT_JS_RUNTIMES) {
+    o.js_runtimes = {};
+    for (const r of list(env.YT_JS_RUNTIMES)) { const [k, ...p] = r.split(':'); o.js_runtimes[k] = p.length ? { path: p.join(':') } : {}; }
+  }
+  return o;
+}
+
+// הרצת yt-dlp: בתהליך החם אם אפשר, אחרת בשורת הפקודה. מחזיר {code, out, err, how}.
+async function ytExec(url, way, o) {
+  if (way.pot) ywStop('מפנים זיכרון לספק ה-PO Token');   // ספק ה-PO כבד: לא שניהם יחד ב-512MB
+  else {
+    const p = ywRun({ url, simulate: !!o.simulate, trace: !!o.trace, opts: ytOpts(way, o.outTpl) }, o.ms, o.onPct, o.ctl);
+    if (p) {
+      const r = await p;
+      if (r.code !== -1) return { ...r, how: 'חם' };
+      log('yt-dlp חם לא הצליח, עוברים לשורת הפקודה:', short(r.err, 200));
+    }
+  }
+  const args = (o.simulate ? ['--simulate', '--print', 'format_id'] : []).concat(ytdlpArgs(url, way, o.outTpl));
+  const onLine = o.onPct ? line => {
+    const m = line.match(/\[download\]\s+([\d.]+)%/);
+    if (m) o.onPct(Math.min(99, Math.round(parseFloat(m[1]))));
+  } : null;
+  const r = await run(YTDLP, args, o.ms, onLine, o.ctl);
+  return { ...r, how: 'רגיל' };
 }
 
 // פונקציות שהבדיקות המקומיות מחליפות (אין יוטיוב/ffmpeg מאחורי נטפרי)
 const media = {
-  download(vid, dir, onPct) {
+  download(vid, dir, onPct, ctl) {
     const url = 'https://www.youtube.com/watch?v=' + vid;
     const found = () => fs.readdirSync(dir).find(f => f.startsWith('src.') && !/\.(part|ytdl)$/.test(f));
     return ytLock(async () => {
       await tryWays('הורדה ' + vid, way => {
         for (const f of fs.readdirSync(dir)) fs.rmSync(path.join(dir, f), { force: true });
-        return run(YTDLP, ytdlpArgs(url, way, path.join(dir, 'src.%(ext)s')), DL_MS, line => {
-          const m = line.match(/\[download\]\s+([\d.]+)%/);
-          if (m) onPct(Math.min(99, Math.round(parseFloat(m[1]))));
-        });
-      }, r => r.code === 0 && !!found());
+        return ytExec(url, way, { outTpl: path.join(dir, 'src.%(ext)s'), ms: DL_MS, onPct, ctl });
+      }, r => r.code === 0 && !!found(), ctl);
       return path.join(dir, found());
     });
   },
-  async convert(src, out) {
+  // שני מעברים בלבד (קודם היו חמישה; על 0.1 מעבד כל מעבר עולה שניות):
+  //   1. פענוח המקור -> מונו -> soxr ל-8kHz -> EQ, לקובץ ביניים ב-float,
+  //      ובאותו מעבר מדידת השיא של כל השיר (volumedetect על עותק).
+  //   2. הגברה קבועה אחת לכל השיר + dither משולש ל-16 ביט.
+  // אותם מסננים ואותו סדר כמו קודם, כך שהצליל זהה. אין כאן שום מסנן שמשנה
+  // עוצמה תוך כדי השיר (לא compressor, לא limiter, לא נרמול דינמי).
+  // המיזוג למונו קורה לפני soxr (קודם אחריו) - אותה תוצאה, חצי עבודה.
+  async convert(src, out, ctl) {
     const sizeOf = f => (fs.existsSync(f) ? fs.statSync(f).size : 0);
     const raw = out.replace(/\.wav$/, '') + '.raw.wav';
-    // שלב 0: המרה ל-8kHz מונו עם soxr, לקובץ ביניים ב-float (בלי עיגול כפול).
-    // זה השלב היחיד שמפענח את המקור (היקר). אם soxr חסר - הממיר הרגיל.
-    const step0 = resampler => run(FFMPEG, ['-y', '-v', 'error', '-i', src, '-vn', '-t', String(MAX_SEC),
-      '-ac', '1', ...(resampler ? ['-af', resampler] : []), '-ar', '8000', '-c:a', 'pcm_f32le', raw], DL_MS);
-    let r0 = await step0(RESAMPLE);
-    if (r0.code !== 0 || sizeOf(raw) < 32000) {
-      log('soxr לא זמין, ממיר רגיל:', short(r0.err, 150));
-      r0 = await step0('');
+    const chain = resampler => ['aformat=channel_layouts=mono', resampler, AUDIO_ON ? AUDIO_EQ : ''].filter(Boolean).join(',');
+    const pass1 = resampler => run(FFMPEG, ['-y', '-hide_banner', '-nostats', '-i', src, '-t', String(MAX_SEC),
+      '-filter_complex', '[0:a]' + chain(resampler) + ',asplit=2[o][m];[m]volumedetect,anullsink',
+      '-map', '[o]', '-ar', '8000', '-c:a', 'pcm_f32le', raw], DL_MS, null, ctl);
+    let soxr = true;
+    let r1 = await pass1(RESAMPLE);
+    if (ctl && ctl.cancelled) throw cancelled();
+    if (r1.code !== 0 || sizeOf(raw) < 32000) {
+      log('soxr לא זמין, ממיר רגיל:', short(r1.err, 150));
+      soxr = false;
+      r1 = await pass1('');
     }
-    if (r0.code !== 0 || sizeOf(raw) < 32000) throw new Error('המרה נכשלה (קוד ' + r0.code + ') ' + short(r0.err, 300));
-    let how = 'בלי עיבוד';
-    // שקטים במקור, לפני העיבוד - כדי להשוות ולדעת מי יצר אותם
-    const rawGaps = await gapsOf(raw).catch(() => null);
-    if (AUDIO_ON) {
-      try { how = await media.process(raw, out); }
-      catch (e) { log('עיבוד שמע נכשל, נשמר בלי עיבוד:', e.message); }
-    }
-    if (sizeOf(out) < 16000) {
-      // בלי עיבוד (או שנכשל): רק המרה ל-16 ביט עם dither
-      const r = await run(FFMPEG, ['-y', '-v', 'error', '-i', raw, '-af', DITHER, '-c:a', 'pcm_s16le', out], DL_MS);
-      if (r.code !== 0 || sizeOf(out) < 16000) throw new Error('המרה סופית נכשלה ' + short(r.err, 200));
-    }
+    if (r1.code !== 0 || sizeOf(raw) < 32000) throw new Error('המרה נכשלה (קוד ' + r1.code + ') ' + short(r1.err, 300));
+    const mean = parseFloat((r1.err.match(/mean_volume:\s*(-?[\d.]+)/) || [])[1]);
+    const peak = parseFloat((r1.err.match(/max_volume:\s*(-?[\d.]+)/) || [])[1]);
+    let how = 'בלי עיבוד', af = DITHER;
+    if (AUDIO_ON && !isNaN(peak)) {
+      const gain = Math.round(Math.min(30, Math.max(-12, AUDIO_PEAK - peak)) * 100) / 100;
+      af = 'volume=' + gain + 'dB:precision=double,' + DITHER;
+      how = 'ממוצע ' + mean + 'dB, שיא ' + peak + 'dB, הגברה קבועה ' + (gain >= 0 ? '+' : '') + gain + 'dB';
+    } else if (AUDIO_ON) how = 'מדידת שיא נכשלה, נשמר בלי הגברה';
+    const r2 = await run(FFMPEG, ['-y', '-v', 'error', '-i', raw, '-af', af, '-c:a', 'pcm_s16le', out], DL_MS, null, ctl);
     try { fs.unlinkSync(raw); } catch (e) {}
-    const gaps = await gapsOf(out).catch(() => null);
-    const fmt = g => g == null ? '?' : g.length + (g.length ? ' [' + g.slice(0, 6).join(', ') + ']' : '');
-    log('שמע:', how + ' | שקטים באמצע: במקור ' + fmt(rawGaps) + ', אחרי עיבוד ' + fmt(gaps));
-    return sizeOf(out);
-  },
-  // EQ -> מדידת שיא -> הגברה קבועה אחת לכל השיר -> dither. אין כאן שום מסנן
-  // שמשנה עוצמה תוך כדי (לא compressor, לא limiter, לא נרמול דינמי).
-  async process(raw, out) {
-    const m = await run(FFMPEG, ['-hide_banner', '-i', raw, '-af', AUDIO_EQ + ',volumedetect', '-f', 'null', '-'], 120000);
-    const mean = parseFloat((m.err.match(/mean_volume:\s*(-?[\d.]+)/) || [])[1]);
-    const peak = parseFloat((m.err.match(/max_volume:\s*(-?[\d.]+)/) || [])[1]);
-    if (m.code !== 0 || isNaN(peak)) throw new Error('מדידה נכשלה: ' + short(m.err, 200));
-    const gain = Math.round(Math.min(30, Math.max(-12, AUDIO_PEAK - peak)) * 100) / 100;
-    const r = await run(FFMPEG, ['-y', '-v', 'error', '-i', raw,
-      '-af', AUDIO_EQ + ',volume=' + gain + 'dB:precision=double,' + DITHER, '-c:a', 'pcm_s16le', out], DL_MS);
-    if (r.code !== 0) throw new Error('עיבוד נכשל: ' + short(r.err, 200));
-    return 'ממוצע ' + mean + 'dB, שיא ' + peak + 'dB, הגברה קבועה ' + (gain >= 0 ? '+' : '') + gain + 'dB';
+    if (ctl && ctl.cancelled) throw cancelled();
+    if (r2.code !== 0 || sizeOf(out) < 16000) throw new Error('המרה סופית נכשלה ' + short(r2.err, 200));
+    return { size: sizeOf(out), how, soxr };
   }
 };
 
@@ -851,96 +1035,250 @@ async function audioSelfTest() {
     const src = path.join(dir, 'src.wav');
     await run(FFMPEG, ['-y', '-v', 'error', '-f', 'lavfi', '-i',
       'sine=frequency=440:duration=8,volume=\'0.05+0.04*sin(2*PI*t*2)\':eval=frame', src], 30000);
-    const raw = path.join(dir, 'song.raw.wav');
-    const r0 = await run(FFMPEG, ['-y', '-v', 'error', '-i', src, '-ac', '1', '-af', RESAMPLE, '-ar', '8000', '-c:a', 'pcm_f32le', raw], 30000);
-    const soxr = r0.code === 0;
-    if (!soxr) await run(FFMPEG, ['-y', '-v', 'error', '-i', src, '-ac', '1', '-ar', '8000', '-c:a', 'pcm_f32le', raw], 30000);
-    const how = await media.process(raw, path.join(dir, 'song.wav'));
+    const t0 = Date.now();
+    const c = await media.convert(src, path.join(dir, 'song.wav'));
+    const ms = Date.now() - t0;
     const gaps = await gapsOf(path.join(dir, 'song.wav'));
-    if (gaps.length) throw new Error('העיבוד יצר שקטים ' + gaps.join(', ') + ': ' + how);
-    return 'תקין: ' + how + ', בלי שקטים, ממיר ' + (soxr ? 'soxr' : 'רגיל (soxr חסר!)');
+    if (gaps.length) throw new Error('העיבוד יצר שקטים ' + gaps.join(', ') + ': ' + c.how);
+    return 'תקין: ' + c.how + ', בלי שקטים, ממיר ' + (c.soxr ? 'soxr' : 'רגיל (soxr חסר!)') + ', ' + ms + 'ms';
   } finally { fs.rm(dir, { recursive: true, force: true }, () => {}); }
 }
 
 // ======================================================================
 // תור הורדות: אחת בכל פעם (המעבד של Render חלש), בלי כפילויות
 // ======================================================================
+// שני סוגי עבודות:
+//   want - מישהו ביקש את השיר (1 = להשמיע, 2 = לשמור, /add, זריעה, שדרוג שמע).
+//          השיר נכנס לספרייה.
+//   spec - הורדה מראש: החיפוש מצא שיר והמתקשר עוד שומע את התפריט. מורידים,
+//          ממירים ומעלים לקובץ זמני בשלוחת העבודה, כך שאם יקיש 1 השיר יתחיל
+//          מיד. אם לא יבחר בו - ההורדה מבוטלת, והשיר לא נכנס לספרייה.
+// מצבים: queued -> run (yt-dlp) -> convert -> upload -> ready (קובץ זמני, מוכן
+// להשמעה) / done (בספרייה). או fail / cancel.
+// בכל מקרה השיר הוא קובץ שלם אחד: אין פיצול לחלקים ואין שום תפר באמצע.
 const jobs = new Map();   // videoId -> job
 const queue = [];
 let busy = false;
+let running = null;       // העבודה שרצה עכשיו
 let lastBot = 0;          // מתי יוטיוב חסם אותנו לאחרונה
 
-// redo = מספר קיים בספרייה שצריך לעבד מחדש (שדרוג שמע), באותו מספר
-function getJob(track, redo) {
+const secs = ms => (Math.round((ms || 0) / 100) / 10) + 's';
+const timings = j => 'הורדה ' + secs(j.tm.dl) + ', המרה ' + secs(j.tm.conv) + ', העלאה ' + secs(j.tm.up) +
+  ', סה״כ ' + secs(Date.now() - j.t0);
+
+function newJob(track, redo, want) {
+  const j = {
+    vid: track.id, title: track.title, state: 'queued', pct: 0, err: '', kind: '', n: '', redo: redo || '',
+    want: !!(want || redo), bump: false, owners: new Set(), play: '', tmp: '', local: '', dir: '', size: 0,
+    t0: Date.now(), endAt: 0, tm: {}, ctl: { cancelled: false, kill: null }, expire: null, libP: null
+  };
+  j.ready = new Promise(res => { j.resolveReady = res; });   // אפשר להשמיע (או שנכשל)
+  j.promise = new Promise(res => { j.resolve = res; });       // הסתיים לגמרי: בספרייה, נכשל או בוטל
+  return j;
+}
+
+// מתקשר שמחכה > הורדה מראש > שדרוג שמע ברקע
+const prio = j => (j.redo && !j.bump ? 2 : j.want ? 0 : 1);
+function enqueue(j) {
+  const k = queue.findIndex(x => prio(x) > prio(j));
+  if (k < 0) queue.push(j); else queue.splice(k, 0, j);
+  pump();
+}
+
+// כשל "קשה" מהדקות האחרונות (חסימה / סרטון לא זמין): לא מנסים שוב מיד
+const hardFail = j => j.state === 'fail' && ['bot', 'unavailable', 'age'].includes(j.kind) && Date.now() - j.endAt < 120000;
+
+// o.spec = הורדה מראש; o.redo = מספר קיים בספרייה לעיבוד מחדש (שדרוג שמע)
+function getJob(track, o) {
+  o = o || {};
   let j = jobs.get(track.id);
-  if (j && j.state !== 'fail' && !(redo && j.state === 'done')) {
-    // מתקשר מבקש שיר שממתין לשדרוג ברקע - מקדמים אותו לראש התור
-    if (!redo && j.redo && j.state === 'queued') {
-      const k = queue.indexOf(j);
-      if (k > 0) { queue.splice(k, 1); queue.unshift(j); }
-    }
+  const usable = j && !j.ctl.cancelled && j.state !== 'cancel' && (j.state !== 'fail' || hardFail(j)) &&
+    !(o.redo && (j.state === 'done' || j.state === 'ready'));
+  if (usable) {
+    if (!o.spec) claim(j);
     return j;
   }
-  j = { vid: track.id, title: track.title, state: 'queued', pct: 0, err: '', kind: '', n: '', redo: redo || '', t0: Date.now() };
-  j.promise = new Promise(res => { j.resolve = res; });
+  j = newJob(track, o.redo, !o.spec);
   jobs.set(track.id, j);
-  // בקשות של מתקשרים קודמות לשדרוגים שברקע
-  if (redo) queue.push(j);
-  else { const k = queue.findIndex(x => x.redo); k < 0 ? queue.push(j) : queue.splice(k, 0, j); }
-  pump();
+  enqueue(j);
   return j;
+}
+
+// מישהו בחר בשיר: מעכשיו הוא נכנס לספרייה ולא יבוטל
+function claim(j) {
+  if (j.state === 'fail' || j.state === 'cancel' || j.ctl.cancelled) return;
+  const was = j.want;
+  j.want = true;
+  j.bump = true;
+  if (j.state === 'queued') { const k = queue.indexOf(j); if (k >= 0) { queue.splice(k, 1); enqueue(j); } }
+  if (!was && j.state === 'ready') toLibrary(j);   // כבר מוכן כקובץ זמני: מעתיקים לספרייה ברקע
+}
+
+// ביטול הורדה מראש שאף אחד לא בחר
+function cancelJob(j, why) {
+  if (j.want || ['done', 'fail', 'cancel'].includes(j.state) || j.ctl.cancelled) return;
+  j.ctl.cancelled = true;
+  clearTimeout(j.expire);
+  const k = queue.indexOf(j);
+  if (k >= 0) queue.splice(k, 1);
+  log('הורדה מראש בוטלה (' + why + '):', j.title);
+  if (running === j) { if (j.ctl.kill) j.ctl.kill(); }   // רץ: עוצרים את yt-dlp / ffmpeg, ו-pump יסגור
+  else if (j.state === 'queued' || j.state === 'ready') {
+    // לא רץ עכשיו - סוגרים מיד
+    if (j.tmp) del(j.tmp + '.wav');
+    j.state = 'cancel';
+    jobEnd(j);
+  }
+}
+
+function jobEnd(j) {
+  if (!j.endAt) j.endAt = Date.now();
+  j.resolveReady(j);
+  if (j.state === 'ready') return;          // מחכה שיבחרו בו (או שיפוג)
+  j.resolve(j);
+  if (j.dir) { fs.rm(j.dir, { recursive: true, force: true }, () => {}); j.dir = ''; j.local = ''; }
+  if (j.state === 'cancel' && jobs.get(j.vid) === j) jobs.delete(j.vid);
 }
 
 async function pump() {
   if (busy) return;
   const j = queue.shift();
-  if (!j) return;
+  if (!j) { idleTick(); return; }
   busy = true;
+  running = j;
   try { await doJob(j); }
   catch (e) {
-    j.state = 'fail';
-    j.err = e.message;
-    j.kind = e.kind || 'other';
-    if (j.kind === 'bot') lastBot = Date.now();
-    log('הורדה נכשלה:', j.vid, j.err.slice(0, 300));
+    if (j.ctl.cancelled || e.kind === 'cancel') j.state = 'cancel';
+    else {
+      j.state = 'fail';
+      j.err = e.message;
+      j.kind = e.kind || 'other';
+      if (j.kind === 'bot') lastBot = Date.now();
+      log('הורדה נכשלה:', j.vid, j.err.slice(0, 300));
+    }
   } finally {
-    j.resolve(j);
+    // בוטל בדיוק כשסיים להעלות את הקובץ הזמני
+    if (j.ctl.cancelled && j.state === 'ready') { if (j.tmp) del(j.tmp + '.wav'); clearTimeout(j.expire); j.state = 'cancel'; }
+    j.endAt = Date.now();
+    jobEnd(j);
     busy = false;
+    running = null;
     // מנקים עבודות ישנות מהזיכרון
-    for (const [k, v] of jobs) if (v.state !== 'queued' && v.state !== 'run' && Date.now() - v.t0 > 3600000) jobs.delete(k);
+    for (const [k, v] of jobs) if (['done', 'fail'].includes(v.state) && Date.now() - v.endAt > 3600000) jobs.delete(k);
     setImmediate(pump);
   }
 }
 
 async function doJob(j) {
+  if (j.ctl.cancelled) throw cancelled();
   if (!j.redo) {
     const have = await libHas(j.vid);
-    if (have) { j.state = 'done'; j.n = have.n; return; }
+    if (have) { j.state = 'done'; j.n = have.n; j.play = LIB + '/' + have.n; return; }
   }
+  if (j.ctl.cancelled) throw cancelled();
   j.state = 'run';
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kav-'));
-  const t0 = Date.now();
+  j.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kav-'));
+  const src = await media.download(j.vid, j.dir, p => { j.pct = p; }, j.ctl);
+  j.tm.dl = Date.now() - j.t0;
+  j.pct = 100;
+  j.state = 'convert';
+  const out = path.join(j.dir, 'song.wav');
+  const c = await media.convert(src, out, j.ctl);
+  try { fs.unlinkSync(src); } catch (e) {}
+  j.tm.conv = Date.now() - j.t0 - j.tm.dl;
+  j.local = out;
+  j.size = c.size;
+  log('שמע:', c.how);
+  j.state = 'upload';
+  if (j.want) return toLibraryNow(j);   // מישהו כבר ביקש: ישר לספרייה, העלאה אחת
+  // הורדה מראש: קובץ זמני בשלוחת העבודה, כדי שאם יבחרו בו - יתחיל מיד
+  const t = Date.now();
+  const tmp = WORK + '/' + PRE + sha(j.vid).slice(0, 12);
+  await uploadAudio(tmp + '.wav', fs.readFileSync(out), 240000);
+  j.tm.up = Date.now() - t;
+  if (j.ctl.cancelled) { del(tmp + '.wav'); throw cancelled(); }
+  j.tmp = tmp;
+  j.play = tmp;
+  j.state = 'ready';
+  log('מוכן מראש להשמעה:', j.title, '|', timings(j));
+  if (j.want) toLibrary(j);   // בחרו בו בזמן ההעלאה
+  else { j.expire = setTimeout(() => cancelJob(j, 'לא נבחר'), SPEC_TTL); j.expire.unref(); }
+}
+
+// העלאה לספרייה מהקובץ המקומי. מעדכן את j.play לספרייה.
+async function toLibraryNow(j) {
   let n = '';
   try {
-    const src = await media.download(j.vid, dir, p => { j.pct = p; });
-    j.pct = 100;
-    j.state = 'convert';
-    const out = path.join(dir, 'song.wav');
-    const size = await media.convert(src, out);
-    try { fs.unlinkSync(src); } catch (e) {}
-    j.state = 'upload';
     n = j.redo || await libReserve();
-    await uploadAudio(LIB + '/' + n + '.wav', fs.readFileSync(out), 240000);
+    const t = Date.now();
+    await uploadAudio(LIB + '/' + n + '.wav', fs.readFileSync(j.local), 240000);
     await libAdd(j.vid, n, j.title);
-    // ברקע, בלי לעכב את המתקשר: מה ימות שמרה בפועל
-    if (env.VERIFY_UPLOADS !== '0') verifyStored(n, Math.round((size - 44) / 1600) / 10).catch(() => {});
+    j.tm.up = (j.tm.up || 0) + (Date.now() - t);
     j.n = n;
+    j.play = LIB + '/' + n;
     j.state = 'done';
-    log(j.redo ? 'עובד מחדש בספרייה:' : 'נשמר בספרייה:', n, '|', j.title, '|', Math.round(size / 1024) + 'KB', (Date.now() - t0) + 'ms');
+    log(j.redo ? 'עובד מחדש בספרייה:' : 'נשמר בספרייה:', n, '|', j.title, '|', Math.round(j.size / 1024) + 'KB |', timings(j));
+    // מה ימות שמרה בפועל - רק כשהשרת פנוי, כדי לא לגזול מעבד ממתקשר שמחכה
+    if (env.VERIFY_UPLOADS !== '0') { const size = j.size; whenIdle(() => verifyStored(n, Math.round((size - 44) / 1600) / 10)); }
   } finally {
     if (n && !j.redo && j.state !== 'done') lib.reserved.delete(n);
-    fs.rm(dir, { recursive: true, force: true }, () => {});
   }
+}
+
+// שיר שהורד מראש ונבחר אחרי שכבר היה מוכן: המתקשר כבר שומע אותו מהקובץ
+// הזמני, ובינתיים (רשת בלבד, בלי מעבד) מעתיקים אותו לספרייה.
+function toLibrary(j) {
+  if (j.libP) return j.libP;
+  clearTimeout(j.expire);
+  j.libP = toLibraryNow(j)
+    .catch(e => {
+      log('העתקה לספרייה נכשלה:', j.title, e.message);
+      j.state = 'fail'; j.kind = 'other'; j.err = 'העתקה לספרייה נכשלה: ' + e.message;
+    })
+    .then(() => {
+      // מי שמאזין עכשיו לקובץ הזמני ימשיך עד הסוף; מוחקים אותו אחר כך
+      const tmp = j.tmp;
+      if (tmp) setTimeout(() => del(tmp + '.wav'), SPEC_TTL).unref();
+      j.endAt = Date.now();
+      jobEnd(j);
+    });
+  return j.libP;
+}
+
+// ----- הורדה מראש לכל שיחה -----
+// track = השיר שהחיפוש מצא. מבטל את ההורדה המוקדמת הקודמת של אותה שיחה
+// (אם אף אחד לא בחר בה).
+function specFor(s, track) {
+  const t = track || (s.items && s.items[s.i]);
+  if (!t || s.gone || !PREFETCH) return;
+  if (s.spec && s.spec.vid === t.id) return;
+  specDrop(s);
+  const j = getJob(t, { spec: true });
+  if (j.want || j.state === 'done' || j.state === 'fail') return;   // אין מה "להחזיק"
+  j.owners.add(s);
+  s.spec = j;
+}
+function specDrop(s) {
+  const j = s.spec;
+  s.spec = null;
+  if (!j) return;
+  j.owners.delete(s);
+  if (!j.want && !j.owners.size) cancelJob(j, 'לא נבחר');
+}
+
+// עבודות רקע שאינן דחופות (אימות מה שימות שמרה) - רק כשאין הורדה ואין תור
+const idleQ = [];
+let idleBusy = false;
+function whenIdle(fn) { idleQ.push(fn); setTimeout(idleTick, 3000).unref(); }
+async function idleTick() {
+  // התהליך החם כובה (בשביל ספק ה-PO Token) או נפל: מעלים אותו שוב כשהשרת פנוי
+  if (!busy && !queue.length && !yw.proc && !yw.starting && env.YT_WORKER !== '0') ywStart();
+  if (idleBusy || busy || queue.length || !idleQ.length) return;
+  idleBusy = true;
+  const fn = idleQ.shift();
+  try { await fn(); } catch (e) {}
+  idleBusy = false;
+  setTimeout(idleTick, 1000).unref();
 }
 
 // ======================================================================
@@ -953,7 +1291,12 @@ setInterval(() => {
   for (const id of Object.keys(calls)) if (now - calls[id].t > 3 * 3600000) { cleanupCall(calls[id]); delete calls[id]; }
 }, 600000).unref();
 
-function cleanupCall(s) { if (s && s.rec) { del(WORK + '/' + s.rec + '.wav'); s.rec = null; } }
+function cleanupCall(s) {
+  if (!s) return;
+  s.gone = true;
+  if (s.rec) { del(WORK + '/' + s.rec + '.wav'); s.rec = null; }
+  specDrop(s);   // הורדה מראש של שיר שלא נבחר - מבוטלת
+}
 
 // כל סבב מקבל שם פרמטר חדש - ימות צוברת פרמטרים לאורך השיחה
 const nextP = (s, pre) => { s.n++; s.p = pre + s.e + s.n; return s.p; };
@@ -970,7 +1313,7 @@ const M = {
   err: 'הייתה תקלה. אמרו שוב את שם השיר ובסיום הקישו סולמית',
   voice: 'אמרו שוב את שם השיר',
   menu: 'להשמעה עכשיו הקישו 1. לשמירה בספרייה הקישו 2. לתוצאה הבאה הקישו 3. לחיפוש אחר הקישו 4. לתפריט הראשי הקישו 0',
-  dl: 'מוריד את השיר. זה לוקח בערך דקה. כדי לא לחכות הקישו 9, והשיר יישמר בספרייה',
+  dl: 'מכין את השיר, עוד רגע. כדי לא לחכות הקישו 9, והשיר יישמר בספרייה',
   after: 'לשמיעה חוזרת הקישו 1. לשיר אחר הקישו 2. לספריית השירים הקישו 6. לתפריט הראשי הקישו 0'
 };
 
@@ -1015,6 +1358,8 @@ async function findSong(s, text) {
   log('בקשה:', said);
   const items = await ytSearch(said);
   if (!items.length) return { none: true, said };
+  // מתחילים להוריד את התוצאה הראשונה כבר עכשיו, עוד לפני שהתפריט מוקרא
+  specFor(s, items[0]);
   return { items, said };
 }
 
@@ -1027,10 +1372,16 @@ async function menuFor(s) {
   return askKey(s, 'menu', [T(intro), T(M.menu)], 7);
 }
 
+// השיר כולו כקובץ אחד: מהספרייה, או מהקובץ הזמני של ההורדה מראש
 function playNow(s, j) {
   s.playing = j;
-  return askKey(s, 'play', [T('מנגן ' + j.title), 'f-/' + LIB + '/' + j.n], 1);
+  if (s.askedAt) {
+    log('המתנה למתקשר:', secs(Date.now() - s.askedAt), '|', j.title, '| מ' + (j.play.startsWith(LIB + '/') ? 'הספרייה' : 'ההורדה מראש'));
+    s.askedAt = 0;
+  }
+  return askKey(s, 'play', [T('מנגן ' + j.title), 'f-/' + j.play], 1);
 }
+const playable = j => !!j.play && (j.state === 'ready' || j.state === 'done' || (j.state === 'fail' && !!j.tmp));
 
 function failMsg(j) {
   if (j.kind === 'bot') return 'יוטיוב חסם את ההורדה. צריך לחדש את החיבור ליוטיוב בשרת';
@@ -1046,6 +1397,7 @@ async function step(s, q) {
   switch (s.stage) {
     case 'rec': {
       if (raw === undefined) return askRec(s, M.again);
+      specDrop(s);
       s.job = findSong(s, '').catch(e => { log('חיפוש נכשל:', e.message); return { error: true }; });
       s.t0 = Date.now();
       return hold(s, 'find', M.search);
@@ -1054,6 +1406,7 @@ async function step(s, q) {
       const text = String(raw == null ? '' : raw).trim();
       if (!text || text === 'None') return askRec(s, M.again);
       s.voiced = true;
+      specDrop(s);
       s.job = findSong(s, text).catch(e => { log('חיפוש נכשל:', e.message); return { error: true }; });
       s.t0 = Date.now();
       return hold(s, 'find', M.search);
@@ -1076,6 +1429,7 @@ async function step(s, q) {
       s.items = r.items;
       s.i = 0;
       s.miss = 0;
+      specFor(s);   // (כבר התחיל בחיפוש; כאן רק ליתר ביטחון)
       return menuFor(s);
     }
     case 'menu': {
@@ -1084,31 +1438,43 @@ async function step(s, q) {
         s.miss++;
         if (s.miss < 2) return menuFor(s);
       }
-      if (key === '3') { s.i = (s.i + 1) % s.items.length; s.miss = 0; return menuFor(s); }
-      if (key === '4') return askRec(s, M.ask);
-      if (key === '0') return 'go_to_folder=/';
+      if (key === '3') { s.i = (s.i + 1) % s.items.length; s.miss = 0; specFor(s); return menuFor(s); }
+      if (key === '4') { specDrop(s); return askRec(s, M.ask); }
+      if (key === '0') { specDrop(s); return 'go_to_folder=/'; }
       if (key === '2') {
-        const j = getJob(t);
-        const msg = j.state === 'done' ? 'השיר כבר נמצא בספרייה' : 'השיר יורד ויישמר בספרייה בשלוחה ' + LIB + ' בעוד כדקה';
+        const j = getJob(t);   // בוחר בשיר: נכנס לספרייה
+        specDrop(s);
+        const msg = j.state === 'done' ? 'השיר כבר נמצא בספרייה'
+          : j.state === 'ready' ? 'השיר נשמר בספרייה בשלוחה ' + LIB
+          : 'השיר יורד ויישמר בספרייה בשלוחה ' + LIB;
         return askRec(s, msg + '. לשיר נוסף אמרו את שמו ובסיום הקישו סולמית');
       }
       if (key === '1' || !key) {
-        const j = getJob(t);
-        if (j.state === 'done') return playNow(s, j);
+        const j = getJob(t);   // בוחר בשיר. אם ההורדה מראש כבר גמרה - מתחיל מיד
+        specDrop(s);
+        s.askedAt = Date.now();
+        if (playable(j)) return playNow(s, j);
+        if (hardFail(j)) { s.askedAt = 0; return askRec(s, failMsg(j) + '. אמרו שם של שיר אחר ובסיום הקישו סולמית'); }
         s.wait = j;
         s.t0 = Date.now();
         s.holds = 0;
-        return hold(s, 'dl', queue.includes(j) && busy ? 'יש שיר אחר בהורדה. השיר שלך בתור' : M.dl);
+        // אולי זה עניין של שניות: מחכים קצת בשקט לפני שמקריאים הודעת המתנה
+        await Promise.race([j.ready, sleep(4000)]);
+        if (playable(j)) { s.wait = null; return playNow(s, j); }
+        return hold(s, 'dl', queue.includes(j) && busy && running !== j ? 'יש שיר אחר בהורדה. השיר שלך בתור' : M.dl);
       }
       return menuFor(s);
     }
     case 'dl': {
       const j = s.wait;
-      if (key === '9') { s.wait = null; return askRec(s, 'השיר ימשיך לרדת ויישמר בספרייה. ' + M.ask); }
-      const r = await Promise.race([j.promise, sleep(6000).then(() => null)]);
+      if (key === '9') { s.wait = null; s.askedAt = 0; return askRec(s, 'השיר ימשיך לרדת ויישמר בספרייה. ' + M.ask); }
+      await Promise.race([j.ready, sleep(6000)]);
+      if (playable(j)) { s.wait = null; return playNow(s, j); }
+      const r = ['fail', 'cancel'].includes(j.state) ? j : null;
       if (!r) {
         if (Date.now() - s.t0 > WAIT_MS) {
           s.wait = null;
+          s.askedAt = 0;
           return askRec(s, 'ההורדה לוקחת יותר מדי זמן. השיר יישמר בספרייה כשיסתיים. ' + M.ask);
         }
         s.holds++;
@@ -1121,8 +1487,10 @@ async function step(s, q) {
         }
         return hold(s, 'dl');
       }
+      // נדיר: ההורדה מראש בוטלה בדיוק כשהמתקשר בחר בה - מתחילים אותה מחדש
+      if (r.state === 'cancel') { s.wait = getJob({ id: r.vid, title: r.title }); return hold(s, 'dl'); }
       s.wait = null;
-      if (r.state === 'done') return playNow(s, r);
+      s.askedAt = 0;
       return askRec(s, failMsg(r) + '. אמרו שם של שיר אחר ובסיום הקישו סולמית');
     }
     case 'play':
@@ -1322,14 +1690,37 @@ async function probeYoutube() {
   const vid = env.PROBE_VIDEO || 'jNQXAC9IVRw';
   return ytLock(async () => {
     const t0 = Date.now();
-    const { way } = await tryWays('בדיקת יוטיוב', w => run(YTDLP, ['--simulate', '--print', 'format_id',
-      ...ytdlpArgs('https://www.youtube.com/watch?v=' + vid, w, path.join(os.tmpdir(), 'probe.%(ext)s'))], 150000),
-    r => r.code === 0 && /\S/.test(r.out)).catch(e => { throw new Error((e.kind === 'bot' ? 'חסימת בוט - ' : '') + e.message); });
-    return 'עובד בדרך "' + WAY_NAMES[way] + '" (' + (Date.now() - t0) + 'ms)';
+    const { way, r } = await tryWays('בדיקת יוטיוב', w => ytExec('https://www.youtube.com/watch?v=' + vid, w,
+      { simulate: true, outTpl: path.join(os.tmpdir(), 'probe.%(ext)s'), ms: 150000 }),
+    x => x.code === 0 && /\S/.test(x.out)).catch(e => { throw new Error((e.kind === 'bot' ? 'חסימת בוט - ' : '') + e.message); });
+    return 'עובד בדרך "' + WAY_NAMES[way] + '" (' + (Date.now() - t0) + 'ms, yt-dlp ' + (r.how || '') + ')';
   });
 }
 
-async function runChecks(full) {
+// בעלייה בלבד: הורדה והמרה אמיתיות של סרטון הבדיקה הקצר (בלי להעלות לימות).
+// מוכיח שכל המסלול עובד עם העוגיות, מראה בלוג כמה זמן כל שלב לוקח על המעבד
+// של Render, ומחמם את המטמון של yt-dlp כך שהמתקשר הראשון לא משלם עליו.
+async function probeDownload() {
+  const vid = env.PROBE_VIDEO || 'jNQXAC9IVRw';
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'kavprobe-'));
+  try {
+    const t0 = Date.now();
+    // בדרך שעבדה בבדיקה הקודמת, עם מעקב זמנים מפורט לכל שלב של yt-dlp (נכתב ללוג)
+    const way = WAYS[bestWay] || WAYS.light;
+    const r = await ytLock(() => ytExec('https://www.youtube.com/watch?v=' + vid, way,
+      { outTpl: path.join(dir, 'src.%(ext)s'), ms: DL_MS, trace: env.YT_TRACE !== '0' }));
+    const f = fs.readdirSync(dir).find(x => x.startsWith('src.') && !/\.(part|ytdl)$/.test(x));
+    if (r.code !== 0 || !f) { const e = new Error(short(r.err, 300) || 'yt-dlp נכשל'); e.kind = classify(r.err || ''); throw e; }
+    const src = path.join(dir, f);
+    const t1 = Date.now();
+    const c = await media.convert(src, path.join(dir, 'p.wav'));
+    return 'הורדה ' + secs(t1 - t0) + ', המרה ' + secs(Date.now() - t1) + ' (סרטון של 19 שניות). ' + c.how;
+  } catch (e) {
+    throw new Error((e.kind === 'bot' ? 'חסימת בוט - ' : '') + e.message);
+  } finally { fs.rm(dir, { recursive: true, force: true }, () => {}); }
+}
+
+async function runChecks(full, boot) {
   status.at = new Date().toISOString();
   await check('ימות', async () => {
     if (!TOKEN) throw new Error('YEMOT_TOKEN ריק');
@@ -1371,12 +1762,19 @@ async function runChecks(full) {
     return (c.list.length ? c.list.length + ' מספרים מורשים' : 'אין רשימה') + ', ' +
       (c.pin ? 'קוד כניסה של ' + c.pin.length + ' ספרות' : 'בלי קוד - מי שלא ברשימה נחסם');
   });
+  await check('yt-dlp חם', async () => {
+    if (env.YT_WORKER === '0') return 'כבוי (YT_WORKER=0), עובדים עם שורת הפקודה';
+    const ok = await ywStart();
+    if (!ok) throw new Error(yw.info + ' - ההורדות עובדות בשורת הפקודה (איטי יותר)');
+    return yw.info + '. הורדה מראש: ' + (PREFETCH ? 'פעילה' : 'כבויה');
+  });
   await check('PO Token', async () => {
     if (!POT) return 'כבוי';
     if (!fs.existsSync(POT_SCRIPT)) throw new Error('לא מותקן: ' + POT_SCRIPT);
     return 'מותקן, עולה לפי דרישה';
   });
   if (full) await check('הורדה מיוטיוב', probeYoutube);
+  if (boot && status.checks['הורדה מיוטיוב'] && status.checks['הורדה מיוטיוב'].ok) await check('הורדה והמרה אמיתית', probeDownload);
   status.checks['משאבים'] = { ok: true, info: 'מכולה ' + MB(cgroupMem()) + ' (שיא ' + MB(cgroupPeak()) + ') מתוך 512MB, השרת ' + MB(process.memoryUsage().rss) };
   log('[בדיקה] משאבים:', status.checks['משאבים'].info);
   status.ok = Object.values(status.checks).every(c => c.ok);
@@ -1387,7 +1785,8 @@ app.get(['/status', '/selftest'], async (req, res) => {
   if (req.query.run === '1' || !status.at) await runChecks(req.query.full === '1');
   res.json({
     ...status,
-    jobs: [...jobs.values()].map(j => ({ vid: j.vid, title: j.title, state: j.state, pct: j.pct, n: j.n, err: j.err ? j.err.slice(0, 200) : undefined })),
+    jobs: [...jobs.values()].map(j => ({ vid: j.vid, title: j.title, state: j.state, want: j.want, pct: j.pct, n: j.n, play: j.play || undefined, tm: j.tm, err: j.err ? j.err.slice(0, 200) : undefined })),
+    ytdlp: yw.info,
     queue: queue.length,
     calls: Object.keys(calls).length,
     lastBot: lastBot ? new Date(lastBot).toISOString() : null
@@ -1429,7 +1828,19 @@ async function upgradeAudio() {
   const old = Object.entries(lib.items).filter(([, it]) => (it.a || 1) < AUDIO_VER);
   if (!old.length) return;
   log('[שדרוג שמע]', old.length, 'שירים יעובדו מחדש ברקע');
-  for (const [vid, it] of old) getJob({ id: vid, title: it.t }, it.n);
+  for (const [vid, it] of old) getJob({ id: vid, title: it.t }, { redo: it.n });
+}
+
+// קבצים זמניים של הורדה מראש שנשארו מעלייה קודמת (השרת נפל / עלה מחדש)
+async function cleanTemp() {
+  if (!TOKEN) return;
+  try {
+    const d = await listDir(WORK);
+    const names = Object.values(d).filter(Array.isArray).flat()
+      .map(f => String((f && (f.name || f.fileName)) || f || '')).filter(n => n.startsWith(PRE));
+    for (const n of names) del(WORK + '/' + n);
+    if (names.length) log('נוקו', names.length, 'קבצים זמניים מעלייה קודמת');
+  } catch (e) { log('ניקוי קבצים זמניים:', e.message); }
 }
 
 // ======================================================================
@@ -1441,12 +1852,20 @@ function start() {
     log('קו שירים מאזין על פורט ' + PORT + ' | עבודה /' + WORK + ' | ספרייה /' + LIB);
     log('עוגיות:', cookieInfo, '| PO Token:', POT || 'כבוי');
     ensureSilence();
+    ywStart();   // yt-dlp חם: נטען עכשיו, כדי שיהיה מוכן לשיחה הראשונה
+    cleanTemp();
     // בדיקה מלאה בעלייה (מופיעה בלוג של Render), ובדיקת יוטיוב כל 6 שעות
     setTimeout(() => cookiesFromStore()
       .then(m => log('עוגיות (עותק בימות):', m))
-      .then(() => runChecks(true)).then(seed).then(upgradeAudio)
+      .then(() => runChecks(true, true)).then(seed).then(upgradeAudio)
       .catch(e => log('בדיקות:', e.message)), 15000);
     setInterval(() => runChecks(true).catch(() => {}), 6 * 3600000).unref();
+    // חימום שעתי כשהקו פנוי: אם יוטיוב החליפה את הנגן שלה, הניתוח האיטי שלו
+    // (פעם אחת לכל נגן) קורה עכשיו ברקע, ולא בזמן שמתקשר מחכה לשיר
+    setInterval(() => {
+      if (busy || queue.length || Object.keys(calls).length || env.YT_WARMUP === '0') return;
+      probeYoutube().catch(e => log('חימום yt-dlp נכשל:', e.message));
+    }, 60 * 60000).unref();
     // שמירה על השירות ער: Render מרדים אחרי 15 דקות בלי בקשות מבחוץ.
     // פנייה לכתובת הציבורית של עצמנו עוברת דרך Render ונחשבת תנועה נכנסת.
     const self = env.RENDER_EXTERNAL_URL || env.SELF_URL;
@@ -1458,4 +1877,4 @@ function start() {
 }
 
 if (require.main === module) start();
-module.exports = { app, media, lib, jobs, setupCookies, runChecks, start };
+module.exports = { app, media, lib, jobs, queue, yw, ywStart, ywStop, ytExec, getJob, cancelJob, setupCookies, runChecks, start };
