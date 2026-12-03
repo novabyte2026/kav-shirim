@@ -943,17 +943,23 @@ const media = {
   },
   // שני מעברים בלבד (קודם היו חמישה; על 0.1 מעבד כל מעבר עולה שניות):
   //   1. פענוח המקור -> מונו -> soxr ל-8kHz -> EQ, לקובץ ביניים ב-float,
-  //      ובאותו מעבר מדידת השיא של כל השיר (volumedetect על עותק).
+  //      ובאותו מעבר מדידת השיא של כל השיר (astats על עותק).
   //   2. הגברה קבועה אחת לכל השיר + dither משולש ל-16 ביט.
-  // אותם מסננים ואותו סדר כמו קודם, כך שהצליל זהה. אין כאן שום מסנן שמשנה
+  // אותם מסננים ואותו סדר כמו קודם. אין כאן שום מסנן שמשנה
   // עוצמה תוך כדי השיר (לא compressor, לא limiter, לא נרמול דינמי).
   // המיזוג למונו קורה לפני soxr (קודם אחריו) - אותה תוצאה, חצי עבודה.
+  // חיתוך (תוקן 3.12.2026): מדידת השיא הייתה ב-volumedetect, שעובד רק ב-16 ביט -
+  // וזה הכריח את כל השרשרת לעבוד ב-16 ביט. שיר מודרני עולה אחרי מונו+soxr+EQ
+  // כ-2 עד 3dB מעל המקסימום, וכל שיא כזה נחתך שטוח בתוך ה-EQ (עיוות בקטעים
+  // החזקים). בלוג זה נראה כ"שיא 0dB, הגברה -1dB" כמעט בכל שיר. עכשיו הכול
+  // ב-float, astats מודד את השיא האמיתי (גם מעל 0dB), וההגברה הקבועה מורידה
+  // אותו בשלמותו - בלי לחתוך כלום.
   async convert(src, out, ctl) {
     const sizeOf = f => (fs.existsSync(f) ? fs.statSync(f).size : 0);
     const raw = out.replace(/\.wav$/, '') + '.raw.wav';
-    const chain = resampler => ['aformat=channel_layouts=mono', resampler, AUDIO_ON ? AUDIO_EQ : ''].filter(Boolean).join(',');
+    const chain = resampler => ['aformat=sample_fmts=fltp:channel_layouts=mono', resampler, AUDIO_ON ? AUDIO_EQ : ''].filter(Boolean).join(',');
     const pass1 = resampler => run(FFMPEG, ['-y', '-hide_banner', '-nostats', '-i', src, '-t', String(MAX_SEC),
-      '-filter_complex', '[0:a]' + chain(resampler) + ',asplit=2[o][m];[m]volumedetect,anullsink',
+      '-filter_complex', '[0:a]' + chain(resampler) + ',asplit=2[o][m];[m]astats=metadata=0,anullsink',
       '-map', '[o]', '-ar', '8000', '-c:a', 'pcm_f32le', raw], DL_MS, null, ctl);
     let soxr = true;
     let r1 = await pass1(RESAMPLE);
@@ -961,11 +967,17 @@ const media = {
     if (r1.code !== 0 || sizeOf(raw) < 32000) {
       log('soxr לא זמין, ממיר רגיל:', short(r1.err, 150));
       soxr = false;
-      r1 = await pass1('');
+      // הממיר הרגיל בתוך השרשרת (לא רק ב--ar ביציאה), כדי שהשיא יימדד ב-8kHz
+      r1 = await pass1('aresample=8000');
     }
     if (r1.code !== 0 || sizeOf(raw) < 32000) throw new Error('המרה נכשלה (קוד ' + r1.code + ') ' + short(r1.err, 300));
-    const mean = parseFloat((r1.err.match(/mean_volume:\s*(-?[\d.]+)/) || [])[1]);
-    const peak = parseFloat((r1.err.match(/max_volume:\s*(-?[\d.]+)/) || [])[1]);
+    // astats כותב בסוף סיכום "Overall" - לוקחים את ההופעה האחרונה של כל ערך
+    const stat = name => {
+      const all = r1.err.match(new RegExp(name + ':\\s*-?[\\d.]+', 'g'));
+      return all ? parseFloat(all.pop().split(':')[1]) : NaN;
+    };
+    const mean = Math.round(stat('RMS level dB') * 10) / 10;
+    const peak = Math.round(stat('Peak level dB') * 100) / 100;
     let how = 'בלי עיבוד', af = DITHER;
     if (AUDIO_ON && !isNaN(peak)) {
       const gain = Math.round(Math.min(30, Math.max(-12, AUDIO_PEAK - peak)) * 100) / 100;
