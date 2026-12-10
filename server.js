@@ -380,14 +380,24 @@ let cookieEnvHash = '', cookieSaved = '', cookieStore = 'לא נבדק';
 // העותק השמור הוא גיבוי בלבד: קודם תמיד העוגיות שב-Render, ורק אם יוטיוב
 // חוסמת אותן מנסים את העותק (ראו tryWays). כך עותק פגום לא יכול להפיל את הקו.
 let cookieEnvText = '', cookieAlt = null, cookieActive = 'env', altFailAt = 0;
+// ימות מוחקת את התו \ מקבצי טקסט, ולכן JSON עם \n ו-\t חוזר בלי שורות ובלי
+// טאבים (נמצא 10.12: העותק השמור היה פגום תמיד). שומרים את העוגיות כ-base64,
+// שאין בו \, ומחזירים טקסט רק אם הוא באמת קובץ עוגיות (יש בו טאבים).
+const b64 = s => Buffer.from(String(s), 'utf8').toString('base64');
+const cookieText = j => {
+  const t = typeof j.b === 'string' ? Buffer.from(j.b, 'base64').toString('utf8') : (typeof j.c === 'string' ? j.c : '');
+  return t.includes('\t') ? t : '';
+};
 async function cookiesFromStore() {
   if (!COOKIE_FILE || !TOKEN) return (cookieStore = 'אין');
   try {
     const txt = await readText(WORK + '/' + COOKIE_STORE);
     if (!txt) return (cookieStore = 'אין עותק שמור עדיין');
     const j = JSON.parse(txt);
-    if (j.h !== cookieEnvHash) return (cookieStore = 'ב-Render יש עוגיות חדשות, הן בשימוש');
-    cookieAlt = j.c;
+    if (j.h !== cookieEnvHash) return (cookieStore = 'העותק השמור הוא של עוגיות קודמות, לא בשימוש');
+    const c = cookieText(j);
+    if (!c) return (cookieStore = 'העותק השמור פגום (פורמט ישן), לא בשימוש');
+    cookieAlt = c;
     return (cookieStore = 'יש עותק גיבוי מ-' + new Date(j.t * 1000).toISOString().slice(0, 16));
   } catch (e) { return (cookieStore = 'קריאת העותק נכשלה: ' + e.message); }
 }
@@ -406,9 +416,46 @@ async function cookiesPersist() {
   if (!/__Secure-1PSID|__Secure-3PSID|\tSID\t/.test(c)) return; // לא שומרים קובץ בלי התחברות
   const h = sha(c);
   if (h === cookieSaved) return;
-  await writeText(WORK + '/' + COOKIE_STORE, JSON.stringify({ h: cookieEnvHash, c, t: Math.floor(Date.now() / 1000) }));
+  await writeText(WORK + '/' + COOKIE_STORE, JSON.stringify({ h: cookieEnvHash, b: b64(c), t: Math.floor(Date.now() / 1000) }));
   cookieSaved = h;
   log('עוגיות: עודכנו ונשמרו בימות');
+}
+
+// ----- עוגיות מהמחשב: סנכרון אוטומטי -----
+// משימה מתוזמנת במחשב (kav-cookies.py --auto) מרעננת כל יום את פרופיל ה-Firefox
+// של הקו ומעלה את העוגיות לקובץ הזה בשלוחת העבודה. הרענון מסובב את העוגיות
+// הקודמות, ולכן עוברים לעותק החדש מיד, בלי לעלות מחדש: בבדיקה כל רבע שעה וגם
+// כשיוטיוב חוסמת. העותק מהמחשב גובר על COOKIES_B64, ש-Render שומר רק כגיבוי
+// לעלייה לפני שהמחשב העלה משהו.
+const COOKIE_PC = 'kavcookies-pc.txt';
+const hasLogin = s => /__Secure-1PSID|__Secure-3PSID|\tSID\t/.test(s);
+let pcT = 0, cookiePc = 'לא נבדק', cookieN = 0;
+async function cookiesFromPc() {
+  if (!TOKEN) { cookiePc = 'אין YEMOT_TOKEN'; return false; }
+  try {
+    const txt = await readText(WORK + '/' + COOKIE_PC);
+    if (!txt) { cookiePc = 'המחשב עוד לא העלה'; return false; }
+    const j = JSON.parse(txt);
+    const when = new Date((j.t || 0) * 1000).toISOString().slice(0, 16);
+    const c = cookieText(j);
+    if (!c || !hasLogin(c)) { cookiePc = 'בקובץ מ-' + when + ' אין עוגיות התחברות תקינות, לא בשימוש'; return false; }
+    if (!(j.t > pcT)) return false;   // כבר בשימוש
+    const body = c.replace(/\r\n?/g, '\n').trim();
+    const text = (/^#\s*(Netscape\s+)?HTTP Cookie File/i.test(body) ? '' : '# Netscape HTTP Cookie File\n') + body + '\n';
+    // קובץ חדש בכל החלפה: הורדה שרצה עכשיו שומרת בסיומה את העוגיות הישנות
+    // לקובץ שלה, ולא דורסת את החדשות
+    COOKIE_FILE = path.join(os.tmpdir(), 'yt-cookies-pc' + (++cookieN) + '.txt');
+    fs.writeFileSync(COOKIE_FILE, text);
+    pcT = j.t;
+    cookieEnvText = text; cookieEnvHash = sha(c); cookieSaved = sha(text);
+    cookieActive = 'env'; cookieAlt = null; altFailAt = 0;
+    cookieStore = 'אין עדיין עותק של העוגיות האלה';
+    const n = body.split('\n').filter(l => l && (!l.startsWith('#') || l.startsWith('#HttpOnly_'))).length;
+    cookieInfo = n + ' עוגיות מהמחשב, כולל התחברות';
+    cookiePc = 'בשימוש, הועלו ב-' + when;
+    log('עוגיות: עוברים לעותק שהמחשב העלה ב-' + when);
+    return true;
+  } catch (e) { cookiePc = 'קריאה נכשלה: ' + e.message; return false; }
 }
 
 // ======================================================================
@@ -680,8 +727,10 @@ const cancelled = () => { const e = new Error('בוטל'); e.kind = 'cancel'; re
 async function tryWays(label, argsFor, okFn, ctl) {
   try { return await tryWaysOnce(label, argsFor, okFn, ctl); }
   catch (e) {
-    // חסימת בוט עם העוגיות הנוכחיות: מנסים פעם אחת את הסט השני (Render / עותק)
-    if (e.kind !== 'bot' || !cookiesSwap()) throw e;
+    // חסימת בוט עם העוגיות הנוכחיות: קודם בודקים אם המחשב העלה עוגיות חדשות
+    // (הרענון היומי שם מסובב את הקודמות), ואם לא - מנסים פעם אחת את הסט השני
+    if (e.kind !== 'bot') throw e;
+    if (!(await cookiesFromPc()) && !cookiesSwap()) throw e;
     try { return await tryWaysOnce(label, argsFor, okFn, ctl); }
     catch (e2) {
       // שתיהן חסומות: חוזרים לעוגיות של Render ולא מנסים שוב חצי שעה
@@ -1764,8 +1813,8 @@ async function runChecks(full, boot) {
     return r.length + ' תוצאות, הראשונה: ' + r[0].title;
   });
   await check('עוגיות', async () => {
-    if (!COOKIE_FILE) throw new Error(cookieInfo);
-    return cookieInfo + '. עותק בימות: ' + cookieStore;
+    if (!COOKIE_FILE) throw new Error(cookieInfo + '. מהמחשב: ' + cookiePc);
+    return cookieInfo + '. מהמחשב: ' + cookiePc + '. עותק בימות: ' + cookieStore;
   });
   await check('עיבוד שמע', audioSelfTest);
   await check('גישה', async () => {
@@ -1867,11 +1916,16 @@ function start() {
     ywStart();   // yt-dlp חם: נטען עכשיו, כדי שיהיה מוכן לשיחה הראשונה
     cleanTemp();
     // בדיקה מלאה בעלייה (מופיעה בלוג של Render), ובדיקת יוטיוב כל 6 שעות
-    setTimeout(() => cookiesFromStore()
+    // קודם העוגיות מהמחשב (אם יש), ורק אחריהן העותק השמור - שתלוי בהן
+    setTimeout(() => cookiesFromPc()
+      .then(() => log('עוגיות (מהמחשב):', cookiePc))
+      .then(cookiesFromStore)
       .then(m => log('עוגיות (עותק בימות):', m))
       .then(() => runChecks(true, true)).then(seed).then(upgradeAudio)
       .catch(e => log('בדיקות:', e.message)), 15000);
     setInterval(() => runChecks(true).catch(() => {}), 6 * 3600000).unref();
+    // עוגיות חדשות מהמחשב (הסנכרון היומי): בדיקה כל רבע שעה
+    setInterval(() => cookiesFromPc().catch(() => {}), 15 * 60000).unref();
     // חימום שעתי כשהקו פנוי: אם יוטיוב החליפה את הנגן שלה, הניתוח האיטי שלו
     // (פעם אחת לכל נגן) קורה עכשיו ברקע, ולא בזמן שמתקשר מחכה לשיר
     setInterval(() => {
@@ -1889,4 +1943,4 @@ function start() {
 }
 
 if (require.main === module) start();
-module.exports = { app, media, lib, jobs, queue, yw, ywStart, ywStop, ytExec, getJob, cancelJob, setupCookies, runChecks, start };
+module.exports = { app, media, lib, jobs, queue, yw, ywStart, ywStop, ytExec, getJob, cancelJob, setupCookies, cookiesFromPc, runChecks, start };

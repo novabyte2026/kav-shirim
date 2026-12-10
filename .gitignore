@@ -12,3 +12,9 @@ server.js.גיבוי-*
 
 # מפת הידע של חוסך טוקנים (נבנית מקומית)
 graphify-out/
+
+# סנכרון העוגיות האוטומטי: קוד הגישה לימות, יומן ומצב (רק במחשב)
+yemot-token.txt
+kav-sync.log
+kav-last-ok.txt
+kav-needs-login.txt
