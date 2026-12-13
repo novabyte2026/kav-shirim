@@ -762,6 +762,9 @@ async function tryWaysOnce(label, argsFor, okFn, ctl) {
     }
     last = short((r.err || r.out).split('\n').filter(l => /ERROR|WARNING: \[youtube\].*(PO Token|cookies)/.test(l)).join(' | ') || r.err || r.out, 500);
     log(label + ' נכשל (' + WAY_NAMES[w] + ', קוד ' + r.code + ', שיא ' + MB(peak) + '):', last);
+    // מה שקדם לשגיאה (למשל למה אף לקוח לא החזיר תשובת נגן). רק ליומן - לא משנה את סיווג הכשל
+    const warns = [...new Set((r.err || '').split('\n').filter(l => /^WARNING:/.test(l) && !/PO Token|cookies/.test(l)))];
+    if (warns.length) log(label + ' אזהרות (' + WAY_NAMES[w] + '):', short(warns.join(' | '), 700));
     if (classify(last) === 'unavailable') break;
   }
   const e = new Error(last || 'yt-dlp נכשל');
