@@ -48,6 +48,18 @@ RUN python3 -m venv /opt/yt \
 ADD https://github.com/Brainicism/bgutil-ytdlp-pot-provider/releases/download/2.0.0/bgutil-ytdlp-pot-provider.zip /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip
 RUN chmod 644 /etc/yt-dlp/plugins/bgutil-ytdlp-pot-provider.zip
 
+# WARP של Cloudflare (15.12.2026): מ-13.12 יוטיוב חוסמת שירים מה-IP של Render.
+# wgcf רושם חיבור WARP חינמי, ו-wireproxy מריץ את מנהרת ה-WireGuard בלי הרשאות
+# root ופותח SOCKS5 מקומי שרק yt-dlp משתמש בו. שני קבצים בינאריים, בלי התקנה.
+ADD https://github.com/ViRb3/wgcf/releases/download/v2.3.1/wgcf_2.3.1_linux_amd64 /opt/warp/wgcf
+ADD https://github.com/windtf/wireproxy/releases/download/v1.1.3/wireproxy_linux_amd64.tar.gz /tmp/wireproxy.tgz
+RUN chmod 755 /opt/warp/wgcf \
+ && mkdir -p /tmp/wp && tar xzf /tmp/wireproxy.tgz -C /tmp/wp \
+ && cp "$(find /tmp/wp -type f -name wireproxy | head -1)" /opt/warp/wireproxy \
+ && chmod 755 /opt/warp/wireproxy \
+ && rm -rf /tmp/wp /tmp/wireproxy.tgz \
+ && /opt/warp/wgcf --help > /dev/null && test -x /opt/warp/wireproxy
+
 COPY --from=pot /app /opt/bgutil
 RUN test -f /opt/bgutil/build/main.js
 

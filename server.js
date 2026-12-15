@@ -695,6 +695,91 @@ async function potUp() {
   return potReady;
 }
 
+// ----- WARP של Cloudflare: כתובת יציאה אחרת ליוטיוב (15.12.2026) -----
+// מ-13.12 יוטיוב מחזירה 429/403 לכל שיר אמיתי שמגיע מה-IP של Render, בכל
+// לקוח, עם עוגיות ובלעדיהן (נבדק באבחון בעלייה). הפתרון: מנהרת WireGuard אל
+// WARP של Cloudflare בתוך השרת עצמו. wireproxy מריץ אותה בלי הרשאות מיוחדות
+// ופותח SOCKS5 מקומי, ורק yt-dlp עובר דרכו (כולל הורדת הקובץ: הכתובות של
+// יוטיוב קשורות ל-IP שביקש אותן). כל השאר (ימות, ג׳מיני, החיפוש) יוצא כרגיל.
+// החשבון (wgcf-account.toml) נשמר בשלוחת העבודה בימות, כדי לא לרשום מכשיר חדש
+// בכל עלייה. YT_WARP=0 מכבה הכול.
+const WARP_DIR = env.WARP_DIR || '/opt/warp';
+const WARP_PORT = String(env.WARP_PORT || '40000');
+const WARP_PROXY = 'socks5h://127.0.0.1:' + WARP_PORT;
+const WARP_STORE = 'kavwarp.txt';
+let warpOk = false, warpProc = null, warpInfo = 'לא הופעל', warpRestarts = 0;
+
+function runIn(cmd, args, cwd, ms) {
+  return new Promise(resolve => {
+    let out = '', p;
+    try { p = spawn(cmd, args, { cwd, stdio: ['ignore', 'pipe', 'pipe'] }); }
+    catch (e) { return resolve({ code: -1, out: e.message }); }
+    const t = setTimeout(() => { try { p.kill('SIGKILL'); } catch (e) {} }, ms);
+    p.stdout.on('data', d => { out += d; });
+    p.stderr.on('data', d => { out += d; });
+    p.on('error', e => { out += e.message; });
+    p.on('close', code => { clearTimeout(t); resolve({ code, out }); });
+  });
+}
+
+async function warpTrace() {
+  const r = await run('curl', ['-s', '-x', WARP_PROXY, '--max-time', '12', 'https://www.cloudflare.com/cdn-cgi/trace'], 15000);
+  const get = k => ((r.out || '').match(new RegExp('^' + k + '=(.*)$', 'm')) || [])[1] || '';
+  return { ok: get('warp') === 'on' || get('warp') === 'plus', ip: get('ip'), colo: get('colo') };
+}
+
+async function warpStart() {
+  if (env.YT_WARP === '0') { warpInfo = 'כבוי (YT_WARP=0)'; return false; }
+  const wgcf = path.join(WARP_DIR, 'wgcf'), wp = path.join(WARP_DIR, 'wireproxy');
+  if (!fs.existsSync(wgcf) || !fs.existsSync(wp)) { warpInfo = 'אין את הקבצים ב-' + WARP_DIR; log('WARP:', warpInfo); return false; }
+  const dir = path.join(os.tmpdir(), 'kavwarp');
+  fs.mkdirSync(dir, { recursive: true });
+  const acct = path.join(dir, 'wgcf-account.toml');
+  let saved = null;
+  try { saved = await readText(WORK + '/' + WARP_STORE); } catch (e) { log('WARP: קריאת החשבון השמור נכשלה:', e.message); }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const fresh = !(saved && /private_key/.test(saved)) || attempt > 0;
+    for (const f of ['wgcf-account.toml', 'wgcf-profile.conf']) fs.rmSync(path.join(dir, f), { force: true });
+    if (fresh) {
+      const r = await runIn(wgcf, ['register', '--accept-tos'], dir, 60000);
+      if (!fs.existsSync(acct)) { warpInfo = 'רישום נכשל: ' + short(r.out, 200); log('WARP:', warpInfo); return false; }
+      try { await writeText(WORK + '/' + WARP_STORE, fs.readFileSync(acct, 'utf8')); log('WARP: נרשם חשבון חדש ונשמר בימות'); }
+      catch (e) { log('WARP: נרשם, אבל השמירה בימות נכשלה:', e.message); }
+    } else fs.writeFileSync(acct, saved);
+    const g = await runIn(wgcf, ['generate'], dir, 60000);
+    if (fs.existsSync(path.join(dir, 'wgcf-profile.conf'))) break;
+    log('WARP: יצירת פרופיל נכשלה' + (fresh ? '' : ' עם החשבון השמור, נרשמים מחדש') + ':', short(g.out, 200));
+    if (fresh) { warpInfo = 'יצירת פרופיל נכשלה'; return false; }
+  }
+  const conf = path.join(dir, 'wp.conf');
+  fs.writeFileSync(conf, fs.readFileSync(path.join(dir, 'wgcf-profile.conf'), 'utf8') +
+    '\n[Socks5]\nBindAddress = 127.0.0.1:' + WARP_PORT + '\n');
+  let tail = '';
+  warpProc = spawn(wp, ['-c', conf], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const keep = d => { tail = (tail + d).slice(-600); };
+  warpProc.stdout.on('data', keep); warpProc.stderr.on('data', keep);
+  warpProc.on('exit', code => {
+    warpProc = null; warpOk = false; warpInfo = 'wireproxy נפל (' + code + ')';
+    log('WARP: wireproxy יצא עם קוד', code, short(tail, 300));
+    if (warpRestarts++ < 5) setTimeout(() => warpStart().catch(e => log('WARP:', e.message)), 30000).unref();
+  });
+  const t0 = Date.now();
+  while (Date.now() - t0 < 30000 && warpProc) {
+    await sleep(1500);
+    const t = await warpTrace();
+    if (t.ok) {
+      warpOk = true;
+      warpInfo = 'פעיל, יוצא מ-' + t.ip + ' (' + t.colo + ')';
+      log('WARP:', warpInfo, '- תוך', (Date.now() - t0) + 'ms');
+      return true;
+    }
+  }
+  warpInfo = 'המנהרה לא עלתה: ' + short(tail, 200);
+  log('WARP:', warpInfo);
+  if (warpProc) { warpRestarts = 99; try { warpProc.kill('SIGKILL'); } catch (e) {} }
+  return false;
+}
+
 // ----- דרכי חילוץ, מהקלה לכבדה -----
 // light: עוגיות בלי ספק PO Token (לקוח tv לא דורש אותו) - הכי חסכוני בזיכרון
 // pot:   עוגיות + PO Token - הנוסחה שהוכחה בייצור
@@ -712,14 +797,22 @@ const WAYS = {
   auto: { cookies: true, pot: false, clients: '' },
   light: { cookies: true, pot: false, clients: env.YT_CLIENTS_LIGHT || 'tv,web_safari' },
   pot: { cookies: true, pot: true, clients: YT_CLIENTS },
-  anon: { cookies: false, pot: true, clients: '' }
+  anon: { cookies: false, pot: true, clients: '' },
+  // דרך WARP (ראו warpStart): אותן עוגיות, כתובת יציאה אחרת
+  warp: { cookies: true, pot: false, clients: env.YT_CLIENTS_WARP || '', proxy: true },
+  warpanon: { cookies: false, pot: false, clients: '', proxy: true }
 };
-const WAY_NAMES = { fast: 'עוגיות (tv_samsung)', auto: 'עוגיות (ברירת מחדל)', light: 'עוגיות (tv,web_safari)', pot: 'עוגיות+PO', anon: 'בלי עוגיות' };
+const WAY_NAMES = { fast: 'עוגיות (tv_samsung)', auto: 'עוגיות (ברירת מחדל)', light: 'עוגיות (tv,web_safari)', pot: 'עוגיות+PO', anon: 'בלי עוגיות', warp: 'WARP+עוגיות', warpanon: 'WARP בלי עוגיות' };
 let bestWay = env.YT_WAY || '';   // הדרך שעבדה לאחרונה - מנסים אותה ראשונה
 function wayOrder() {
   const all = (COOKIE_FILE ? (env.YT_FAST === '0' ? ['light', 'pot'] : ['fast', 'auto', 'light', 'pot']) : []).concat(POT ? ['anon'] : []);
   if (!all.length) all.push('anon');
-  return bestWay && all.includes(bestWay) ? [bestWay, ...all.filter(w => w !== bestWay)] : all;
+  const best = l => bestWay && l.includes(bestWay) ? [bestWay, ...l.filter(w => w !== bestWay)] : l;
+  // כש-WARP פעיל הוא ראשון: מה-IP של Render שירים נחסמים (מ-13.12), וכל ניסיון
+  // ישיר שנכשל עולה כ-20 שניות למתקשר. YT_WARP_FIRST=0 = WARP רק כגיבוי בסוף.
+  const warp = warpOk ? (COOKIE_FILE ? ['warp', 'warpanon'] : ['warpanon']) : [];
+  if (warp.length && env.YT_WARP_FIRST !== '0') return [...best(warp), ...best(all)];
+  return best([...all, ...warp]);
 }
 
 // ctl = בקר ביטול של עבודה (הורדה מראש שלא נבחרה): עוצר מיד, בלי לנסות דרכים נוספות
@@ -778,6 +871,7 @@ function ytdlpArgs(url, way, outTpl) {
     ...(way.pot && POT ? ['--extractor-args', 'youtubepot-bgutilhttp:base_url=' + POT] : []),
     ...(way.clients ? ['--extractor-args', 'youtube:player_client=' + way.clients] : []),
     ...(way.cookies && COOKIE_FILE ? ['--cookies', COOKIE_FILE] : []),
+    ...(way.proxy ? ['--proxy', WARP_PROXY] : []),
     ...(env.YT_JS_RUNTIMES ? ['--js-runtimes', env.YT_JS_RUNTIMES] : []),
     '--remote-components', env.YT_EJS || 'ejs:github',
     '--extractor-retries', '2', '--retries', '3', '--fragment-retries', '3',
@@ -953,6 +1047,7 @@ function ytOpts(way, outTpl) {
     outtmpl: { default: outTpl }, extractor_args: ea, remote_components: [env.YT_EJS || 'ejs:github']
   };
   if (way.cookies && COOKIE_FILE) o.cookiefile = COOKIE_FILE;
+  if (way.proxy) o.proxy = WARP_PROXY;
   if (env.YT_JS_RUNTIMES) {
     o.js_runtimes = {};
     for (const r of list(env.YT_JS_RUNTIMES)) { const [k, ...p] = r.split(':'); o.js_runtimes[k] = p.length ? { path: p.join(':') } : {}; }
@@ -1792,14 +1887,19 @@ async function diagClients() {
   if (env.YT_DIAG === '0') return;
   const vid = env.YT_DIAG_VIDEO || '2epkZXzWpGU';
   const url = 'https://www.youtube.com/watch?v=' + vid;
-  const tests = (env.YT_DIAG_TESTS || 'default,web_music,web_creator,mweb,web,web_safari,tv,tv_simply,tv_samsung,web_embedded,android_vr,ios,default/skip,anon:android_vr,anon:default,anon:web_embedded').split(',');
-  log('[אבחון] מתחיל: ' + tests.length + ' בדיקות על ' + vid);
+  // 15.12 נמדד: כל 15 הבדיקות הישירות (בלי WARP) נכשלו ב-429/403. עכשיו בודקים את WARP.
+  const tests = (env.YT_DIAG_TESTS || 'warp:default,warp:tv_simply,warp:web_embedded,warp:mweb,warpanon:default,default').split(',');
+  log('[אבחון] מתחיל: ' + tests.length + ' בדיקות על ' + vid + ' | WARP: ' + warpInfo);
   for (const t of tests) {
     if (busy || queue.length || Object.keys(calls).length) { log('[אבחון] נעצר - יש שיחה'); return; }
-    const anon = t.startsWith('anon:');
-    const [client, skip] = t.replace('anon:', '').split('/');
+    const mode = (t.match(/^(anon|warp|warpanon):/) || [])[1] || '';
+    const anon = mode === 'anon' || mode === 'warpanon';
+    const viaWarp = mode === 'warp' || mode === 'warpanon';
+    if (viaWarp && !warpOk) { log('[אבחון] ' + t + ': דילוג - WARP לא פעיל'); continue; }
+    const [client, skip] = t.replace(/^[a-z]+:/, '').split('/');
     const ea = 'youtube:player_client=' + client + (skip ? ';player_skip=webpage' : '');
     const args = ['--simulate', '--print', 'format_id', '--no-playlist', '--no-colors',
+      ...(viaWarp ? ['--proxy', WARP_PROXY] : []),
       ...(!anon && COOKIE_FILE ? ['--cookies', COOKIE_FILE] : []),
       '--extractor-args', ea, '--remote-components', env.YT_EJS || 'ejs:github',
       '--socket-timeout', '20', '-f', 'bestaudio[format_id!*=drc]/bestaudio/18/best', url];
@@ -1807,7 +1907,7 @@ async function diagClients() {
     const r = await ytLock(() => run(YTDLP, args, 120000));
     const fmt = (r.out || '').trim().split('\n').pop();
     const why = (r.err || '').match(/HTTP Error \d+[^)]*|Sign in to confirm[^.]*|Requested format is not available|Failed to extract any player response|page needs to be reloaded|LOGIN_REQUIRED|Video unavailable|not available[^.]*|bot/g) || [];
-    log('[אבחון] ' + (anon ? 'בלי עוגיות ' : 'עוגיות ') + client + (skip ? ' בלי דף' : '') + ': ' +
+    log('[אבחון] ' + (viaWarp ? 'WARP ' : '') + (anon ? 'בלי עוגיות ' : 'עוגיות ') + client + (skip ? ' בלי דף' : '') + ': ' +
       (r.code === 0 && fmt ? 'תקין - פורמט ' + fmt : 'נכשל - ' + ([...new Set(why)].join(' | ') || short(r.err, 160))) +
       ' (' + Math.round((Date.now() - t0) / 1000) + 's)');
   }
@@ -1839,6 +1939,12 @@ async function runChecks(full, boot) {
     const m = await sttModels();
     return good.length + ' מפתחות עובדים (' + good.join(', ') + ')' +
       (bad.length ? '. פסולים והוצאו: ' + bad.join(' | ') : '') + '. מודלים: ' + m.join(', ');
+  });
+  await check('WARP', async () => {
+    if (!warpOk) throw new Error(warpInfo);
+    const t = await warpTrace();
+    if (!t.ok) throw new Error('המנהרה לא עונה');
+    return 'פעיל, יוצא מ-' + t.ip + ' (' + t.colo + ')';
   });
   await check('חיפוש יוטיוב', async () => {
     const r = await ytSearch('אדון עולם');
@@ -1954,6 +2060,7 @@ function start() {
       .then(() => log('עוגיות (מהמחשב):', cookiePc))
       .then(cookiesFromStore)
       .then(m => log('עוגיות (עותק בימות):', m))
+      .then(() => warpStart().catch(e => { warpInfo = 'שגיאה: ' + e.message; log('WARP:', warpInfo); }))
       .then(() => runChecks(true, true)).then(diagClients).then(seed).then(upgradeAudio)
       .catch(e => log('בדיקות:', e.message)), 15000);
     setInterval(() => runChecks(true).catch(() => {}), 6 * 3600000).unref();
