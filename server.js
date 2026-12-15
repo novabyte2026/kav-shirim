@@ -1784,6 +1784,36 @@ async function probeDownload() {
   } finally { fs.rm(dir, { recursive: true, force: true }, () => {}); }
 }
 
+// אבחון חד-פעמי בעלייה (15.12.2026): מאז 13.12 יוטיוב מחזירה 429/403 לכל שיר
+// אמיתי מה-IP של Render, בזמן שסרטון הבדיקה (שאינו שיר) עדיין עובר. כאן בודקים
+// על שיר אמיתי איזה לקוח של יוטיוב עוד עובר, עם העוגיות ובלעדיהן. רק חילוץ, בלי
+// הורדה. כל תוצאה היא שורה בלוג שמתחילה ב-[אבחון]. YT_DIAG=0 מכבה.
+async function diagClients() {
+  if (env.YT_DIAG === '0') return;
+  const vid = env.YT_DIAG_VIDEO || '2epkZXzWpGU';
+  const url = 'https://www.youtube.com/watch?v=' + vid;
+  const tests = (env.YT_DIAG_TESTS || 'default,web_music,web_creator,mweb,web,web_safari,tv,tv_simply,tv_samsung,web_embedded,android_vr,ios,default/skip,anon:android_vr,anon:default,anon:web_embedded').split(',');
+  log('[אבחון] מתחיל: ' + tests.length + ' בדיקות על ' + vid);
+  for (const t of tests) {
+    if (busy || queue.length || Object.keys(calls).length) { log('[אבחון] נעצר - יש שיחה'); return; }
+    const anon = t.startsWith('anon:');
+    const [client, skip] = t.replace('anon:', '').split('/');
+    const ea = 'youtube:player_client=' + client + (skip ? ';player_skip=webpage' : '');
+    const args = ['--simulate', '--print', 'format_id', '--no-playlist', '--no-colors',
+      ...(!anon && COOKIE_FILE ? ['--cookies', COOKIE_FILE] : []),
+      '--extractor-args', ea, '--remote-components', env.YT_EJS || 'ejs:github',
+      '--socket-timeout', '20', '-f', 'bestaudio[format_id!*=drc]/bestaudio/18/best', url];
+    const t0 = Date.now();
+    const r = await ytLock(() => run(YTDLP, args, 120000));
+    const fmt = (r.out || '').trim().split('\n').pop();
+    const why = (r.err || '').match(/HTTP Error \d+[^)]*|Sign in to confirm[^.]*|Requested format is not available|Failed to extract any player response|page needs to be reloaded|LOGIN_REQUIRED|Video unavailable|not available[^.]*|bot/g) || [];
+    log('[אבחון] ' + (anon ? 'בלי עוגיות ' : 'עוגיות ') + client + (skip ? ' בלי דף' : '') + ': ' +
+      (r.code === 0 && fmt ? 'תקין - פורמט ' + fmt : 'נכשל - ' + ([...new Set(why)].join(' | ') || short(r.err, 160))) +
+      ' (' + Math.round((Date.now() - t0) / 1000) + 's)');
+  }
+  log('[אבחון] הסתיים');
+}
+
 async function runChecks(full, boot) {
   status.at = new Date().toISOString();
   await check('ימות', async () => {
@@ -1924,7 +1954,7 @@ function start() {
       .then(() => log('עוגיות (מהמחשב):', cookiePc))
       .then(cookiesFromStore)
       .then(m => log('עוגיות (עותק בימות):', m))
-      .then(() => runChecks(true, true)).then(seed).then(upgradeAudio)
+      .then(() => runChecks(true, true)).then(diagClients).then(seed).then(upgradeAudio)
       .catch(e => log('בדיקות:', e.message)), 15000);
     setInterval(() => runChecks(true).catch(() => {}), 6 * 3600000).unref();
     // עוגיות חדשות מהמחשב (הסנכרון היומי): בדיקה כל רבע שעה
