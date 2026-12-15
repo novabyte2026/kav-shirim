@@ -697,16 +697,22 @@ async function potUp() {
 
 // ----- WARP של Cloudflare: כתובת יציאה אחרת ליוטיוב (15.12.2026) -----
 // מ-13.12 יוטיוב מחזירה 429/403 לכל שיר אמיתי שמגיע מה-IP של Render, בכל
-// לקוח, עם עוגיות ובלעדיהן (נבדק באבחון בעלייה). הפתרון: מנהרת WireGuard אל
-// WARP של Cloudflare בתוך השרת עצמו. wireproxy מריץ אותה בלי הרשאות מיוחדות
-// ופותח SOCKS5 מקומי, ורק yt-dlp עובר דרכו (כולל הורדת הקובץ: הכתובות של
-// יוטיוב קשורות ל-IP שביקש אותן). כל השאר (ימות, ג׳מיני, החיפוש) יוצא כרגיל.
-// החשבון (wgcf-account.toml) נשמר בשלוחת העבודה בימות, כדי לא לרשום מכשיר חדש
-// בכל עלייה. YT_WARP=0 מכבה הכול.
+// לקוח, עם עוגיות ובלעדיהן (נבדק באבחון בעלייה). הפתרון: מנהרה אל WARP של
+// Cloudflare בתוך השרת עצמו, שפותחת SOCKS5 מקומי. רק yt-dlp עובר דרכו (כולל
+// הורדת הקובץ: הקישורים של יוטיוב קשורים ל-IP שביקש אותם). כל השאר (ימות,
+// ג׳מיני, החיפוש) יוצא כרגיל. שני מנועים:
+//   usque (ברירת מחדל): MASQUE על HTTP/2, כלומר TCP לפורט 443. ב-Render נמדד
+//     ש-WireGuard (UDP) לא מקבל תשובה בכלל, אז זה המנוע שעובד שם.
+//   wireproxy: WireGuard רגיל (UDP). WARP_ENGINE=wireproxy.
+// בשניהם המנהרה היא IPv4 בלבד (נמדד 15.12 בגיטהאב): עם IPv4+IPv6 היציאה מתחלפת
+// בין שתי כתובות, ויוטיוב מחזירה 403 על הקובץ או מבקשת "להתחבר".
+// החשבון נשמר בשלוחת העבודה בימות, כדי לא לרשום מכשיר חדש בכל עלייה.
+// YT_WARP=0 מכבה הכול.
 const WARP_DIR = env.WARP_DIR || '/opt/warp';
+const WARP_ENGINE = env.WARP_ENGINE || 'usque';
 const WARP_PORT = String(env.WARP_PORT || '40000');
-const WARP_PROXY = 'socks5h://127.0.0.1:' + WARP_PORT;
-const WARP_STORE = 'kavwarp.txt';
+const WARP_PROXY = (env.WARP_SCHEME || 'socks5h') + '://127.0.0.1:' + WARP_PORT;
+const WARP_STORE = WARP_ENGINE === 'usque' ? 'kavwarp-usque.txt' : 'kavwarp.txt';
 let warpOk = false, warpProc = null, warpInfo = 'לא הופעל', warpRestarts = 0;
 
 function runIn(cmd, args, cwd, ms) {
@@ -728,55 +734,102 @@ async function warpTrace() {
   return { ok: get('warp') === 'on' || get('warp') === 'plus', ip: get('ip'), colo: get('colo') };
 }
 
-async function warpStart() {
-  if (env.YT_WARP === '0') { warpInfo = 'כבוי (YT_WARP=0)'; return false; }
+async function warpSave(file) {
+  try { await writeText(WORK + '/' + WARP_STORE, fs.readFileSync(file, 'utf8')); log('WARP: נרשם חשבון חדש ונשמר בימות'); }
+  catch (e) { log('WARP: נרשם, אבל השמירה בימות נכשלה:', e.message); }
+}
+
+// מכין את הפקודה שמריצה את המנהרה. fresh = לרשום חשבון חדש גם אם יש שמור.
+async function warpPrepUsque(dir, saved, fresh) {
+  const bin = path.join(WARP_DIR, 'usque');
+  const cfg = path.join(dir, 'usque.json');
+  fs.rmSync(cfg, { force: true });
+  if (!fresh && saved && /private_key/.test(saved)) fs.writeFileSync(cfg, saved);
+  else {
+    const r = await runIn(bin, ['-c', cfg, 'register', '-a'], dir, 60000);
+    if (!fs.existsSync(cfg)) { warpInfo = 'רישום נכשל: ' + short(r.out, 200); return null; }
+    await warpSave(cfg);
+  }
+  return [bin, ['-c', cfg, 'socks', '--http2', '-b', '127.0.0.1', '-p', WARP_PORT, '-S', '--always-reconnect']];
+}
+
+async function warpPrepWireproxy(dir, saved, fresh) {
   const wgcf = path.join(WARP_DIR, 'wgcf'), wp = path.join(WARP_DIR, 'wireproxy');
-  if (!fs.existsSync(wgcf) || !fs.existsSync(wp)) { warpInfo = 'אין את הקבצים ב-' + WARP_DIR; log('WARP:', warpInfo); return false; }
-  const dir = path.join(os.tmpdir(), 'kavwarp');
-  fs.mkdirSync(dir, { recursive: true });
-  const acct = path.join(dir, 'wgcf-account.toml');
-  let saved = null;
-  try { saved = await readText(WORK + '/' + WARP_STORE); } catch (e) { log('WARP: קריאת החשבון השמור נכשלה:', e.message); }
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const fresh = !(saved && /private_key/.test(saved)) || attempt > 0;
-    for (const f of ['wgcf-account.toml', 'wgcf-profile.conf']) fs.rmSync(path.join(dir, f), { force: true });
-    if (fresh) {
-      const r = await runIn(wgcf, ['register', '--accept-tos'], dir, 60000);
-      if (!fs.existsSync(acct)) { warpInfo = 'רישום נכשל: ' + short(r.out, 200); log('WARP:', warpInfo); return false; }
-      try { await writeText(WORK + '/' + WARP_STORE, fs.readFileSync(acct, 'utf8')); log('WARP: נרשם חשבון חדש ונשמר בימות'); }
-      catch (e) { log('WARP: נרשם, אבל השמירה בימות נכשלה:', e.message); }
-    } else fs.writeFileSync(acct, saved);
-    const g = await runIn(wgcf, ['generate'], dir, 60000);
-    if (fs.existsSync(path.join(dir, 'wgcf-profile.conf'))) break;
-    log('WARP: יצירת פרופיל נכשלה' + (fresh ? '' : ' עם החשבון השמור, נרשמים מחדש') + ':', short(g.out, 200));
-    if (fresh) { warpInfo = 'יצירת פרופיל נכשלה'; return false; }
+  const acct = path.join(dir, 'wgcf-account.toml'), prof = path.join(dir, 'wgcf-profile.conf');
+  for (const f of [acct, prof]) fs.rmSync(f, { force: true });
+  if (!fresh && saved && /private_key/.test(saved)) fs.writeFileSync(acct, saved);
+  else {
+    const r = await runIn(wgcf, ['register', '--accept-tos'], dir, 60000);
+    if (!fs.existsSync(acct)) { warpInfo = 'רישום נכשל: ' + short(r.out, 200); return null; }
+    await warpSave(acct);
+  }
+  const g = await runIn(wgcf, ['generate'], dir, 60000);
+  if (!fs.existsSync(prof)) { warpInfo = 'יצירת פרופיל נכשלה: ' + short(g.out, 200); return null; }
+  let text = fs.readFileSync(prof, 'utf8');
+  if (env.WARP_V6 !== '1') {
+    text = text.split(/\r?\n/).map(l => {
+      const m = l.match(/^\s*Address\s*=\s*(.*)$/);
+      if (!m) return l;
+      const v4 = m[1].split(',').map(s => s.trim()).filter(a => /^\d+\.\d+\.\d+\.\d+/.test(a));
+      return v4.length ? 'Address = ' + v4.join(', ') : null;
+    }).filter(l => l !== null).join('\n');
   }
   const conf = path.join(dir, 'wp.conf');
-  fs.writeFileSync(conf, fs.readFileSync(path.join(dir, 'wgcf-profile.conf'), 'utf8') +
-    '\n[Socks5]\nBindAddress = 127.0.0.1:' + WARP_PORT + '\n');
-  let tail = '';
-  warpProc = spawn(wp, ['-c', conf], { stdio: ['ignore', 'pipe', 'pipe'] });
-  const keep = d => { tail = (tail + d).slice(-600); };
-  warpProc.stdout.on('data', keep); warpProc.stderr.on('data', keep);
-  warpProc.on('exit', code => {
-    warpProc = null; warpOk = false; warpInfo = 'wireproxy נפל (' + code + ')';
-    log('WARP: wireproxy יצא עם קוד', code, short(tail, 300));
-    if (warpRestarts++ < 5) setTimeout(() => warpStart().catch(e => log('WARP:', e.message)), 30000).unref();
+  fs.writeFileSync(conf, text + '\n[Socks5]\nBindAddress = 127.0.0.1:' + WARP_PORT + '\n');
+  return [wp, ['-c', conf]];
+}
+
+// מריץ את המנהרה ומחכה שתענה (עד 40 שניות). אם נופלת אחרי שעבדה - עולה מחדש.
+async function warpLaunch(cmd) {
+  let tail = '', alive = true;
+  const p = spawn(cmd[0], cmd[1], { stdio: ['ignore', 'pipe', 'pipe'] });
+  warpProc = p;
+  const keep = d => { tail = (tail + d).slice(-800); };
+  p.stdout.on('data', keep); p.stderr.on('data', keep);
+  p.on('error', e => { tail += ' ' + e.message; });
+  p.on('exit', code => {
+    alive = false;
+    if (warpProc === p) warpProc = null;
+    if (!warpOk || warpProc) return;           // נכשל בעלייה - warpStart מטפל בזה
+    warpOk = false; warpInfo = WARP_ENGINE + ' נפל (' + code + ')';
+    log('WARP: המנהרה נפלה, קוד', code, short(tail, 300));
+    if (warpRestarts++ < 5) setTimeout(() => warpStart().catch(e => log('WARP:', e.message)), 20000).unref();
   });
   const t0 = Date.now();
-  while (Date.now() - t0 < 30000 && warpProc) {
-    await sleep(1500);
+  while (Date.now() - t0 < 40000 && alive) {
+    await sleep(2000);
     const t = await warpTrace();
     if (t.ok) {
       warpOk = true;
-      warpInfo = 'פעיל, יוצא מ-' + t.ip + ' (' + t.colo + ')';
+      warpInfo = WARP_ENGINE + ' פעיל, יוצא מ-' + t.ip + ' (' + t.colo + ')';
       log('WARP:', warpInfo, '- תוך', (Date.now() - t0) + 'ms');
       return true;
     }
   }
-  warpInfo = 'המנהרה לא עלתה: ' + short(tail, 200);
+  warpInfo = 'המנהרה לא עלתה (' + WARP_ENGINE + '): ' + short(tail, 300);
   log('WARP:', warpInfo);
-  if (warpProc) { warpRestarts = 99; try { warpProc.kill('SIGKILL'); } catch (e) {} }
+  if (alive) { try { p.kill('SIGKILL'); } catch (e) {} }
+  if (warpProc === p) warpProc = null;
+  return false;
+}
+
+async function warpStart() {
+  if (env.YT_WARP === '0') { warpInfo = 'כבוי (YT_WARP=0)'; return false; }
+  const need = WARP_ENGINE === 'usque' ? ['usque'] : ['wgcf', 'wireproxy'];
+  if (need.some(f => !fs.existsSync(path.join(WARP_DIR, f)))) { warpInfo = 'אין את הקבצים ב-' + WARP_DIR; log('WARP:', warpInfo); return false; }
+  if (warpProc) { try { warpProc.kill('SIGKILL'); } catch (e) {} warpProc = null; }
+  warpOk = false;
+  const dir = path.join(os.tmpdir(), 'kavwarp');
+  fs.mkdirSync(dir, { recursive: true });
+  let saved = null;
+  try { saved = await readText(WORK + '/' + WARP_STORE); } catch (e) { log('WARP: קריאת החשבון השמור נכשלה:', e.message); }
+  const hasSaved = !!(saved && /private_key/.test(saved));
+  // ניסיון ראשון עם החשבון השמור; אם המנהרה לא עולה - חשבון חדש, פעם אחת
+  for (const fresh of hasSaved ? [false, true] : [true]) {
+    const cmd = await (WARP_ENGINE === 'usque' ? warpPrepUsque : warpPrepWireproxy)(dir, saved, fresh);
+    if (!cmd) { log('WARP:', warpInfo); return false; }
+    if (await warpLaunch(cmd)) return true;
+  }
   return false;
 }
 

@@ -59,6 +59,14 @@ RUN chmod 755 /opt/warp/wgcf \
  && chmod 755 /opt/warp/wireproxy \
  && rm -rf /tmp/wp /tmp/wireproxy.tgz \
  && /opt/warp/wgcf --help > /dev/null && test -x /opt/warp/wireproxy
+# usque: אותו WARP, אבל על HTTP/2 (TCP לפורט 443). ב-Render ה-WireGuard (UDP)
+# לא מקבל תשובה, אז זה המנוע שבשימוש (WARP_ENGINE, ברירת מחדל usque).
+ADD https://github.com/Diniboy1123/usque/releases/download/v5.0.0/usque_5.0.0_linux_amd64.zip /tmp/usque.zip
+RUN mkdir -p /tmp/usq && unzip -o -q /tmp/usque.zip -d /tmp/usq \
+ && cp "$(find /tmp/usq -type f -name usque | head -1)" /opt/warp/usque \
+ && chmod 755 /opt/warp/usque \
+ && rm -rf /tmp/usq /tmp/usque.zip \
+ && /opt/warp/usque --help > /dev/null
 
 COPY --from=pot /app /opt/bgutil
 RUN test -f /opt/bgutil/build/main.js
